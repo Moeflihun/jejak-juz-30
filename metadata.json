@@ -1,0 +1,6 @@
+{
+  "name": "Jejak Juz 30: Petualangan Umar",
+  "description": "Game petualangan aksi 2D mengumpulkan 37 lembaran surah Juz 30 dari An-Nas hingga An-Naba bersama Umar melalui hafalan suara dan pertarungan melawan cyborg.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

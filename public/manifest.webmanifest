@@ -1,0 +1,16 @@
+{
+  "name": "Jejak Juz 30",
+  "short_name": "Jejak Juz 30",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0e1525",
+  "theme_color": "#0e1525",
+  "start_url": "/",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "64x64 32x32 24x24 16x16",
+      "type": "image/x-icon"
+    }
+  ]
+}

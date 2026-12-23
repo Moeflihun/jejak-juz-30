@@ -1,0 +1,206 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVES ====================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'lihunsholehudin@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 3
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDeviceId(id) {
+      return id is string
+        && id.size() >= 8
+        && id.size() <= 100
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPaymentSettings(data) {
+      return data.keys().hasAll([
+          'bankName', 'accountNumber', 'accountHolder', 'priceIdr', 'whatsapp', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bankName', 'accountNumber', 'accountHolder', 'priceIdr', 'whatsapp', 'updatedAt'
+        ])
+        && data.bankName is string && data.bankName.size() >= 2 && data.bankName.size() <= 60
+        && data.accountNumber is string && data.accountNumber.size() <= 40
+        && data.accountHolder is string && data.accountHolder.size() <= 80
+        && data.priceIdr is number && data.priceIdr >= 1000 && data.priceIdr <= 10000000
+        && data.whatsapp is string && data.whatsapp.size() <= 24
+        && data.updatedAt == request.time;
+    }
+
+    function isValidOrderSchema(data) {
+      return data.keys().hasAll([
+          'buyerName', 'buyerContact', 'transferRef', 'amount',
+          'deviceId', 'deviceLabel', 'status', 'licenseCode', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'buyerName', 'buyerContact', 'transferRef', 'amount',
+          'deviceId', 'deviceLabel', 'status', 'licenseCode', 'createdAt', 'updatedAt'
+        ])
+        && data.buyerName is string && data.buyerName.size() >= 2 && data.buyerName.size() <= 80
+        && data.buyerContact is string && data.buyerContact.size() >= 5 && data.buyerContact.size() <= 40
+        && data.transferRef is string && data.transferRef.size() <= 120
+        && data.amount is number && data.amount == 20000
+        && isValidDeviceId(data.deviceId)
+        && data.deviceLabel is string && data.deviceLabel.size() <= 60
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.licenseCode is string && data.licenseCode.size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidLicenseSchema(data) {
+      return data.keys().hasAll([
+          'code', 'status', 'boundDeviceId', 'boundDeviceLabel', 'orderId', 'buyerName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'status', 'boundDeviceId', 'boundDeviceLabel', 'orderId', 'buyerName', 'createdAt', 'redeemedAt'
+        ])
+        && data.code is string && data.code.size() >= 8 && data.code.size() <= 32
+        && data.code.matches('^[A-Z0-9\\-]+$')
+        && data.status in ['unused', 'bound', 'revoked']
+        && data.boundDeviceId is string && data.boundDeviceId.size() <= 100
+        && data.boundDeviceLabel is string && data.boundDeviceLabel.size() <= 60
+        && data.orderId is string && data.orderId.size() <= 100
+        && data.buyerName is string && data.buyerName.size() <= 80
+        && data.createdAt is timestamp;
+    }
+
+    // ==================== CONNECTION HEALTH CHECK ====================
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // ==================== PAYMENT SETTINGS (BSI INFO) ====================
+    match /appSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'payment';
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && isValidId(settingId)
+        && settingId == 'payment'
+        && isValidPaymentSettings(incoming());
+      allow delete: if false;
+    }
+
+    // ==================== PAYMENT ORDERS (RP 20.000) ====================
+    match /orders/{orderId} {
+      // Buyers watch only their own unguessable UUID order doc (length >= 16); list is Admin-only.
+      allow get: if isValidId(orderId) && (isAdmin() || orderId.size() >= 16);
+      allow list: if isAdmin();
+
+      // Any player can submit a pending Rp 20.000 transfer order
+      allow create: if isValidId(orderId)
+        && orderId.size() >= 16
+        && isValidOrderSchema(incoming())
+        && incoming().status == 'pending'
+        && incoming().licenseCode == ''
+        && incoming().createdAt == request.time;
+
+      // Only verified admin can approve/reject orders and attach the generated license code
+      allow update: if isValidOrderSchema(incoming())
+        && isAdmin()
+        && isValidId(orderId)
+        && incoming().buyerName == existing().buyerName
+        && incoming().buyerContact == existing().buyerContact
+        && incoming().amount == existing().amount
+        && incoming().deviceId == existing().deviceId
+        && incoming().deviceLabel == existing().deviceLabel
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'licenseCode', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // ==================== SINGLE-DEVICE LICENSE CODES ====================
+    match /licenses/{code} {
+      // Players can only look up the exact license code they possess; list is strictly Admin-only.
+      allow get: if isValidId(code) && (isAdmin() || code.size() >= 8);
+      allow list: if isAdmin();
+
+      // Only verified admin can mint new license codes
+      allow create: if isAdmin()
+        && isValidId(code)
+        && isValidLicenseSchema(incoming())
+        && incoming().code == code
+        && incoming().status == 'unused'
+        && incoming().boundDeviceId == ''
+        && incoming().createdAt == request.time;
+
+      // Two strict update actions:
+      // 1) Admin revoke/manage
+      // 2) One-time atomic device binding by the FIRST player phone redeeming an unused code!
+      allow update: if isValidLicenseSchema(incoming())
+        && isValidId(code)
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().orderId == existing().orderId
+        && incoming().buyerName == existing().buyerName
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'boundDeviceId', 'boundDeviceLabel', 'redeemedAt'
+        ])
+        && (
+          isAdmin()
+          || (
+            existing().status == 'unused'
+            && existing().boundDeviceId == ''
+            && incoming().status == 'bound'
+            && isValidDeviceId(incoming().boundDeviceId)
+            && incoming().redeemedAt == request.time
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(code);
+    }
+
+    // ==================== ONE-TIME 24-HOUR FREE TRIAL PER DEVICE ====================
+    function isValidTrialSchema(data) {
+      return data.keys().hasAll(['deviceId', 'deviceLabel', 'startedAt'])
+        && data.keys().hasOnly(['deviceId', 'deviceLabel', 'startedAt'])
+        && isValidDeviceId(data.deviceId)
+        && data.deviceLabel is string && data.deviceLabel.size() <= 60
+        && data.startedAt is timestamp;
+    }
+
+    match /trials/{deviceId} {
+      // Each device can only look up its own unguessable random DEV_ id; listing is Admin-only.
+      allow get: if isValidDeviceId(deviceId) && (isAdmin() || deviceId.size() >= 16);
+      allow list: if isAdmin();
+
+      // Strictly create-once using Firestore server timestamp (cannot backdate or extend).
+      allow create: if isValidDeviceId(deviceId)
+        && deviceId.size() >= 16
+        && isValidTrialSchema(incoming())
+        && incoming().deviceId == deviceId
+        && incoming().startedAt == request.time;
+
+      allow update: if false;
+      allow delete: if isAdmin() && isValidDeviceId(deviceId);
+    }
+  }
+}

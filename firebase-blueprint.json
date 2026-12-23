@@ -1,0 +1,100 @@
+{
+  "entities": {
+    "PaymentSettings": {
+      "title": "PaymentSettings",
+      "description": "BSI bank transfer instructions and game price managed by admin.",
+      "type": "object",
+      "properties": {
+        "bankName": { "type": "string", "maxLength": 60 },
+        "accountNumber": { "type": "string", "maxLength": 40 },
+        "accountHolder": { "type": "string", "maxLength": 80 },
+        "priceIdr": { "type": "number" },
+        "whatsapp": { "type": "string", "maxLength": 24 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bankName", "accountNumber", "accountHolder", "priceIdr", "whatsapp", "updatedAt"]
+    },
+    "PaymentOrder": {
+      "title": "PaymentOrder",
+      "description": "Player Rp 20.000 transfer confirmation waiting for admin approval and automatic code issuance.",
+      "type": "object",
+      "properties": {
+        "buyerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "buyerContact": { "type": "string", "minLength": 5, "maxLength": 40 },
+        "transferRef": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "deviceId": { "type": "string", "minLength": 8, "maxLength": 100, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceLabel": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "licenseCode": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "buyerName",
+        "buyerContact",
+        "transferRef",
+        "amount",
+        "deviceId",
+        "deviceLabel",
+        "status",
+        "licenseCode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "License": {
+      "title": "License",
+      "description": "Single-device locked activation code issued after Rp 20.000 payment approval.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 8, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "status": { "type": "string", "enum": ["unused", "bound", "revoked"] },
+        "boundDeviceId": { "type": "string", "maxLength": 100 },
+        "boundDeviceLabel": { "type": "string", "maxLength": 60 },
+        "orderId": { "type": "string", "maxLength": 100 },
+        "buyerName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "redeemedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "code",
+        "status",
+        "boundDeviceId",
+        "boundDeviceLabel",
+        "orderId",
+        "buyerName",
+        "createdAt"
+      ]
+    },
+    "DeviceTrial": {
+      "title": "DeviceTrial",
+      "description": "Immutable one-time 24-hour free trial start record locked to a single deviceId.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "minLength": 16, "maxLength": 100, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceLabel": { "type": "string", "maxLength": 60 },
+        "startedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "deviceLabel", "startedAt"]
+    }
+  },
+  "firestore": {
+    "/appSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PaymentSettings" },
+      "description": "Public read-only BSI bank payment settings (doc: payment); writable only by verified admin."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/PaymentOrder" },
+      "description": "Payment requests submitted by players for Rp 20.000; only admin can list or approve."
+    },
+    "/licenses/{code}": {
+      "schema": { "$ref": "#/entities/License" },
+      "description": "Activation codes locked atomically to the first redeeming deviceId."
+    },
+    "/trials/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceTrial" },
+      "description": "Immutable one-time 24-hour free trial record per deviceId anchored to server request.time."
+    }
+  }
+}
