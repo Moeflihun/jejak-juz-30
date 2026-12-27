@@ -1,9 +1,11 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   runTransaction,
@@ -27,6 +29,7 @@ export interface PaymentSettings {
   accountHolder: string;
   priceIdr: number;
   whatsapp: string;
+  waTemplate?: string;
   updatedAt?: Timestamp;
 }
 
@@ -55,30 +58,73 @@ export interface LicenseRecord {
   redeemedAt?: Timestamp;
 }
 
+export const DEFAULT_WA_TEMPLATE = [
+  "Assalamu'alaikum Admin Jejak Juz 30,",
+  'Saya ingin konfirmasi pembayaran:',
+  '• Order ID: {orderId}',
+  '• Nominal: {nominal} ({bank})',
+  '• Nama Lengkap: {nama}',
+  '• No. WhatsApp: {wa}',
+  '• Catatan/Bukti Transfer: {catatan}',
+  '',
+  'Mohon verifikasi & kirimkan kode aktivasi. Terima kasih.',
+].join('\n');
+
 export const DEFAULT_PAYMENT_SETTINGS: PaymentSettings = {
   bankName: 'BSI (Bank Syariah Indonesia)',
   accountNumber: '7345927586',
   accountHolder: 'Admin Jejak Juz 30',
   priceIdr: 20000,
   whatsapp: '',
+  waTemplate: DEFAULT_WA_TEMPLATE,
 };
+
+function mergePaymentSettings(raw: Partial<PaymentSettings> | undefined): PaymentSettings {
+  if (!raw) return DEFAULT_PAYMENT_SETTINGS;
+  const acct = raw.accountNumber?.trim();
+  return {
+    ...DEFAULT_PAYMENT_SETTINGS,
+    ...raw,
+    accountNumber:
+      !acct || /belum diatur/i.test(acct) ? DEFAULT_PAYMENT_SETTINGS.accountNumber : acct,
+    waTemplate:
+      typeof raw.waTemplate === 'string' && raw.waTemplate.trim().length > 0
+        ? raw.waTemplate
+        : DEFAULT_WA_TEMPLATE,
+  };
+}
 
 export async function fetchPaymentSettings(): Promise<PaymentSettings> {
   try {
     const snap = await getDoc(doc(db, 'appSettings', 'payment'));
     if (!snap.exists()) return DEFAULT_PAYMENT_SETTINGS;
-    const data = snap.data() as PaymentSettings;
-    const acct = data.accountNumber?.trim();
-    return {
-      ...DEFAULT_PAYMENT_SETTINGS,
-      ...data,
-      accountNumber:
-        !acct || /belum diatur/i.test(acct) ? DEFAULT_PAYMENT_SETTINGS.accountNumber : acct,
-    };
+    return mergePaymentSettings(snap.data() as Partial<PaymentSettings>);
   } catch (error) {
     console.warn('Could not read payment settings:', error);
     return DEFAULT_PAYMENT_SETTINGS;
   }
+}
+
+export function subscribePaymentSettings(
+  onData: (settings: PaymentSettings) => void,
+  onStatus?: (status: 'live' | 'local') => void
+): () => void {
+  return onSnapshot(
+    doc(db, 'appSettings', 'payment'),
+    (snap) => {
+      onData(
+        snap.exists()
+          ? mergePaymentSettings(snap.data() as Partial<PaymentSettings>)
+          : DEFAULT_PAYMENT_SETTINGS
+      );
+      onStatus?.('live');
+    },
+    (err) => {
+      console.warn('Live payment settings listener fallback:', err);
+      onData(DEFAULT_PAYMENT_SETTINGS);
+      onStatus?.('local');
+    }
+  );
 }
 
 export async function savePaymentSettings(settings: Omit<PaymentSettings, 'updatedAt'>): Promise<void> {
@@ -90,6 +136,7 @@ export async function savePaymentSettings(settings: Omit<PaymentSettings, 'updat
       accountHolder: settings.accountHolder.trim().slice(0, 80),
       priceIdr: Math.max(1000, Math.min(10_000_000, Math.round(settings.priceIdr))),
       whatsapp: settings.whatsapp.trim().slice(0, 24),
+      waTemplate: (settings.waTemplate ?? DEFAULT_WA_TEMPLATE).trim().slice(0, 800),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -98,18 +145,24 @@ export async function savePaymentSettings(settings: Omit<PaymentSettings, 'updat
 }
 
 export async function submitPaymentOrder(input: {
+  orderId?: string;
   buyerName: string;
   buyerContact: string;
   transferRef: string;
+  amount?: number;
 }): Promise<string> {
-  const orderId = generateOrderId();
+  const orderId =
+    input.orderId && /^JUZ30-\d{8}-[A-Z0-9]{4}$/.test(input.orderId.trim().toUpperCase())
+      ? input.orderId.trim().toUpperCase()
+      : generateOrderId();
+  const safeAmount = Math.max(1000, Math.min(10_000_000, Math.round(input.amount ?? 20000)));
   const path = `orders/${orderId}`;
   try {
     await setDoc(doc(db, 'orders', orderId), {
       buyerName: input.buyerName.trim().slice(0, 80),
       buyerContact: input.buyerContact.trim().slice(0, 40),
       transferRef: input.transferRef.trim().slice(0, 120),
-      amount: 20000,
+      amount: safeAmount,
       deviceId: getDeviceId(),
       deviceLabel: getDeviceLabel(),
       status: 'pending',
@@ -148,6 +201,28 @@ export async function listOrdersForAdmin(): Promise<PaymentOrder[]> {
   }
 }
 
+export function subscribeOrdersForAdmin(
+  onData: (orders: PaymentOrder[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PaymentOrder, 'id'>),
+        }))
+      );
+    },
+    (err) => {
+      console.warn('Live orders listener error:', err);
+      onError?.(err);
+    }
+  );
+}
+
 export async function listLicensesForAdmin(): Promise<LicenseRecord[]> {
   const path = 'licenses';
   try {
@@ -157,6 +232,23 @@ export async function listLicensesForAdmin(): Promise<LicenseRecord[]> {
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export function subscribeLicensesForAdmin(
+  onData: (licenses: LicenseRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'licenses'), orderBy('createdAt', 'desc'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => d.data() as LicenseRecord));
+    },
+    (err) => {
+      console.warn('Live licenses listener error:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function approveOrderAndIssueCode(order: PaymentOrder): Promise<string> {
@@ -201,8 +293,35 @@ export async function rejectOrder(orderId: string): Promise<void> {
   }
 }
 
-export async function createManualLicense(buyerName: string): Promise<string> {
-  const code = generateLicenseCode();
+export async function deleteOrder(orderId: string): Promise<void> {
+  const cleanId = orderId.trim();
+  if (!/^[a-zA-Z0-9_-]{3,128}$/.test(cleanId)) {
+    throw new Error('ID pesanan tidak valid.');
+  }
+  const path = `orders/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'orders', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createManualLicense(
+  buyerName: string,
+  customCode?: string
+): Promise<string> {
+  let code = generateLicenseCode();
+  if (customCode && customCode.trim().length > 0) {
+    const cleaned = customCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    if (cleaned.length < 8 || cleaned.length > 32 || !/^[A-Z0-9-]+$/.test(cleaned)) {
+      throw new Error('Kode kustom harus 8–32 karakter (huruf besar A–Z, angka 0–9, atau tanda -).');
+    }
+    const existing = await getDoc(doc(db, 'licenses', cleaned));
+    if (existing.exists()) {
+      throw new Error(`Kode ${cleaned} sudah ada. Gunakan kode lain atau biarkan kosong untuk otomatis.`);
+    }
+    code = cleaned;
+  }
   const path = `licenses/${code}`;
   try {
     await setDoc(doc(db, 'licenses', code), {
@@ -228,6 +347,19 @@ export async function revokeLicense(code: string): Promise<void> {
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteRevokedLicense(code: string): Promise<void> {
+  const cleanCode = code.trim().toUpperCase();
+  if (!/^[A-Z0-9-]+$/.test(cleanCode) || cleanCode.length < 3 || cleanCode.length > 64) {
+    throw new Error('Kode aktivasi tidak valid.');
+  }
+  const path = `licenses/${cleanCode}`;
+  try {
+    await deleteDoc(doc(db, 'licenses', cleanCode));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -266,15 +398,16 @@ export async function redeemLicenseForDevice(rawCode: string): Promise<RedeemRes
           return {
             ok: true,
             code,
-            message: 'Kode terverifikasi untuk perangkat ini. Selamat bermain!',
+            message: 'Kode terverifikasi untuk sesi perangkat ini. Selamat bermain!',
           };
         }
         return {
           ok: false,
-          message: `Kode sudah terpakai di perangkat lain (${data.boundDeviceLabel || 'HP lain'}) dan tidak dapat dipindahkan.`,
+          message:
+            'Kode sudah terpakai pada akun/sesi lain. Jika ganti HP atau bersihkan cache, hubungi admin dengan menyertakan order_id.',
         };
       }
-      // First-time atomic lock to THIS device!
+      // First-time atomic binding to THIS verified session/device
       tx.update(ref, {
         status: 'bound',
         boundDeviceId: deviceId,
@@ -284,7 +417,7 @@ export async function redeemLicenseForDevice(rawCode: string): Promise<RedeemRes
       return {
         ok: true,
         code,
-        message: 'Berhasil! Kode kini terkunci khusus untuk HP/perangkat ini.',
+        message: 'Berhasil! Kode aktivasi telah terverifikasi pada akun/sesi ini.',
       };
     });
     return result;

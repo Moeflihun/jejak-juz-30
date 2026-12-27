@@ -15,7 +15,11 @@ import {
   X,
 } from 'lucide-react';
 import type { AyatItem } from '../types/game';
-import { normalizeArabic, splitArabicWords } from '../utils/arabicMatch';
+import {
+  scoreLocalRecitation,
+  splitArabicWords,
+  type LocalRecitationScore,
+} from '../utils/arabicMatch';
 import { detectTajwidHints, type TajwidHint } from '../utils/tajwidHints';
 import { playAyatAudio, stopAyatAudio, type AyatAudioState } from '../audio/quranAudio';
 import { sfx } from '../audio/sfx';
@@ -27,31 +31,54 @@ interface RecitationModalProps {
   surahArabic: string;
   ayatItems: AyatItem[];
   nextWeaponHint?: string;
+  minPassPct?: number;
   onComplete: () => void;
   onCancel: () => void;
 }
 
-interface TajwidIssue {
-  word: string;
-  category: 'makhroj' | 'tajwid' | 'harakat' | 'mad' | 'lafal';
-  note: string;
+// Minimal Web Speech API typings for strict TypeScript compilation across browsers
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+  confidence: number;
 }
-
-interface TajwidEvalResult {
-  heardArabic: string;
-  makhrojScore: number;
-  tajwidScore: number;
-  overallScore: number;
-  criticalError: boolean;
-  passed: boolean;
-  matchedWordIndices: number[];
-  summaryId: string;
-  issues: TajwidIssue[];
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
 }
+interface SpeechRecognitionEventLike extends Event {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+interface SpeechRecognitionErrorEventLike extends Event {
+  error: string;
+}
+interface SpeechRecognitionLike extends EventTarget {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  onspeechend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
-const MAX_RECORD_SEC = 25;
-const NO_SPEECH_TIMEOUT_MS = 7000;
-const BASE_SPEECH_RMS = 0.024;
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
 
 const HINT_TONE_CLASS: Record<TajwidHint['tone'], string> = {
   emerald: 'border-[#059669]/40 bg-[#d1fae5] text-[#065f46]',
@@ -61,55 +88,13 @@ const HINT_TONE_CLASS: Record<TajwidHint['tone'], string> = {
   violet: 'border-[#7c3aed]/40 bg-[#ede9fe] text-[#5b21b6]',
 };
 
-const CATEGORY_LABEL: Record<TajwidIssue['category'], string> = {
-  makhroj: 'Makhroj',
-  tajwid: 'Tajwid',
-  harakat: 'Harakat',
-  mad: 'Mad',
-  lafal: 'Lafal',
+const CATEGORY_LABEL: Record<'lafal' | 'tempo', string> = {
+  lafal: 'Lafadz',
+  tempo: 'Tempo',
 };
 
-function canRecordAudio(): boolean {
-  if (typeof window === 'undefined') return false;
-  return (
-    typeof navigator.mediaDevices?.getUserMedia === 'function' &&
-    typeof MediaRecorder !== 'undefined'
-  );
-}
-
-function pickSupportedMimeType(): string {
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
-    return '';
-  }
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-    'audio/ogg',
-  ];
-  for (const type of candidates) {
-    try {
-      if (MediaRecorder.isTypeSupported(type)) return type;
-    } catch {
-      // ignore unsupported check
-    }
-  }
-  return '';
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = dataUrl.indexOf(',');
-      resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
-    };
-    reader.onerror = () => reject(new Error('Gagal membaca rekaman audio.'));
-    reader.readAsDataURL(blob);
-  });
-}
+const NO_SPEECH_TIMEOUT_MS = 8500;
+const MAX_LISTEN_MS = 28_000;
 
 function scoreTone(score: number, threshold: number): string {
   if (score >= threshold) return 'text-[#34d399]';
@@ -124,25 +109,25 @@ export function RecitationModal({
   surahArabic,
   ayatItems,
   nextWeaponHint,
+  minPassPct = 65,
   onComplete,
   onCancel,
 }: RecitationModalProps) {
+  const safeMinPassPct = Math.max(30, Math.min(100, Math.round(minPassPct)));
+  const safeLafadzPassPct = Math.max(25, safeMinPassPct - 3);
+  const speechSupported = useMemo(() => getSpeechRecognitionCtor() !== null, []);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [audioState, setAudioState] = useState<AyatAudioState>('idle');
-  const [recording, setRecording] = useState(false);
-  const [evaluating, setEvaluating] = useState(false);
-  const [recordingSec, setRecordingSec] = useState(0);
-  const [voiceLevel, setVoiceLevel] = useState(0);
-  const [speechDetected, setSpeechDetected] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState('');
   const [pauseProgress, setPauseProgress] = useState(0);
   const [matchedIndices, setMatchedIndices] = useState<number[]>([]);
-  const [evalResult, setEvalResult] = useState<TajwidEvalResult | null>(null);
-  const [micSupported] = useState(() => canRecordAudio());
+  const [evalResult, setEvalResult] = useState<LocalRecitationScore | null>(null);
   const [micError, setMicError] = useState<string | null>(null);
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [suggestSusun, setSuggestSusun] = useState(false);
   const [showHint, setShowHint] = useState(true);
   const [inputMode, setInputMode] = useState<'voice' | 'tap'>(() =>
-    canRecordAudio() ? 'voice' : 'tap'
+    getSpeechRecognitionCtor() ? 'voice' : 'tap'
   );
   const [tappedOrder, setTappedOrder] = useState<number[]>([]);
   const [wrongTile, setWrongTile] = useState<number | null>(null);
@@ -150,18 +135,17 @@ export function RecitationModal({
   const [ayatVerified, setAyatVerified] = useState(false);
   const [timeoutNotice, setTimeoutNotice] = useState<string | null>(null);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const vadRafRef = useRef<number | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const discardRecordingRef = useRef(false);
-  const recMimeRef = useRef<string>('audio/webm');
-  const recTimerRef = useRef<number | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const finalCandidatesRef = useRef<string[]>([]);
+  const bestTranscriptRef = useRef<string>('');
+  const speechStartedAtRef = useRef<number | null>(null);
+  const lastResultAtRef = useRef<number | null>(null);
+  const listenStartedAtRef = useRef<number>(0);
+  const silenceIntervalRef = useRef<number | null>(null);
+  const discardOnEndRef = useRef<boolean>(false);
+  const hadFatalErrorRef = useRef<boolean>(false);
   const advancingRef = useRef(false);
   const lastTickSecRef = useRef<number | null>(null);
-  const abortEvalRef = useRef<AbortController | null>(null);
-  const noSpeechAutoRef = useRef(false);
 
   const activeAyat = ayatItems[currentIdx] ?? ayatItems[0];
   const arabicWords = useMemo(
@@ -173,34 +157,20 @@ export function RecitationModal({
     [activeAyat]
   );
 
-  // Map flagged issue words to word indices for subtle amber underline cues
-  const issueNoteByWordIdx = useMemo(() => {
-    const map = new Map<number, string>();
-    if (!evalResult || evalResult.issues.length === 0) return map;
-    const normWords = arabicWords.map(normalizeArabic);
-    for (const issue of evalResult.issues) {
-      const targetNorm = normalizeArabic(issue.word);
-      if (!targetNorm) continue;
-      for (let i = 0; i < normWords.length; i++) {
-        if (!normWords[i]) continue;
-        if (normWords[i] === targetNorm || normWords[i].includes(targetNorm) || targetNorm.includes(normWords[i])) {
-          if (!map.has(i)) {
-            map.set(i, `${CATEGORY_LABEL[issue.category]}: ${issue.note}`);
-          }
-        }
-      }
-    }
-    return map;
-  }, [evalResult, arabicWords]);
+  // Subtle amber highlight on unmatched words after local grading
+  const missingWordSet = useMemo(
+    () => new Set(evalResult && !evalResult.passed ? evalResult.missingWordIndices : []),
+    [evalResult]
+  );
 
-  // Extra gentle gate duration in voice mode so learners can recite with proper mad & tajwid
+  // Generous gate duration so young learners can recite calmly
   const ayatDurationSec = useMemo(
     () => Math.max(18, Math.round(arabicWords.length * 5.2)),
     [arabicWords.length]
   );
   const [timeLeft, setTimeLeft] = useState<number>(ayatDurationSec);
 
-  // Shuffled word indices for accessible tap-to-assemble fallback
+  // Shuffled word indices for Mode Susun
   const shuffledIndices = useMemo(() => {
     const arr = arabicWords.map((_, i) => i);
     for (let i = arr.length - 1; i > 0; i--) {
@@ -210,67 +180,53 @@ export function RecitationModal({
     return arr;
   }, [arabicWords, currentIdx]);
 
-  const clearVad = useCallback(() => {
-    if (vadRafRef.current !== null) {
-      window.cancelAnimationFrame(vadRafRef.current);
-      vadRafRef.current = null;
+  const clearSilenceTimer = useCallback(() => {
+    if (silenceIntervalRef.current !== null) {
+      window.clearInterval(silenceIntervalRef.current);
+      silenceIntervalRef.current = null;
     }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {
-        // ignore close errors
-      });
-      audioCtxRef.current = null;
-    }
-    setVoiceLevel(0);
     setPauseProgress(0);
-    setSpeechDetected(false);
   }, []);
 
-  const clearRecTimer = useCallback(() => {
-    if (recTimerRef.current !== null) {
-      window.clearInterval(recTimerRef.current);
-      recTimerRef.current = null;
-    }
-  }, []);
-
-  const releaseStream = useCallback(() => {
-    if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
-      mediaStreamRef.current = null;
-    }
-  }, []);
-
-  const cancelRecordingAndEval = useCallback(() => {
-    discardRecordingRef.current = true;
-    noSpeechAutoRef.current = false;
-    clearVad();
-    clearRecTimer();
-    if (abortEvalRef.current) {
-      abortEvalRef.current.abort();
-      abortEvalRef.current = null;
-    }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {
-        // ignore
+  const stopRecognition = useCallback(
+    (discard = false) => {
+      discardOnEndRef.current = discard;
+      clearSilenceTimer();
+      const rec = recognitionRef.current;
+      if (rec) {
+        try {
+          if (discard) rec.abort();
+          else rec.stop();
+        } catch {
+          // ignore if already stopped
+        }
+        if (discard) {
+          recognitionRef.current = null;
+          setListening(false);
+        }
+      } else {
+        setListening(false);
       }
-    }
-    mediaRecorderRef.current = null;
-    releaseStream();
-    setRecording(false);
-    setRecordingSec(0);
-    setEvaluating(false);
-  }, [clearVad, clearRecTimer, releaseStream]);
+    },
+    [clearSilenceTimer]
+  );
 
   const handleAyatPassed = useCallback(() => {
     if (advancingRef.current) return;
     advancingRef.current = true;
     setAyatVerified(true);
-    clearVad();
-    clearRecTimer();
-    releaseStream();
-    setRecording(false);
+    clearSilenceTimer();
+    const rec = recognitionRef.current;
+    if (rec) {
+      discardOnEndRef.current = true;
+      try {
+        rec.abort();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    setListening(false);
     sfx.ayatComplete();
     setCompletedIdxSet((prev) => (prev.includes(currentIdx) ? prev : [...prev, currentIdx]));
 
@@ -280,318 +236,246 @@ export function RecitationModal({
       if (currentIdx + 1 < ayatItems.length) {
         setCurrentIdx((i) => i + 1);
         setEvalResult(null);
+        setLiveTranscript('');
         setMatchedIndices([]);
         setTappedOrder([]);
         setWrongTile(null);
         setMicError(null);
-        setQuotaExceeded(false);
-        setRecordingSec(0);
+        setSuggestSusun(false);
       } else {
         onComplete();
       }
     }, 620);
-  }, [currentIdx, ayatItems.length, onComplete, clearVad, clearRecTimer, releaseStream]);
+  }, [currentIdx, ayatItems.length, onComplete, clearSilenceTimer]);
 
-  const evaluateAudioBlob = useCallback(
-    async (blob: Blob, rawMime: string) => {
-      if (!activeAyat) return;
-      if (blob.size < 600) {
-        setMicError('Rekaman terlalu singkat. Tekan mikrofon lalu bacakan ayat sampai selesai.');
-        return;
-      }
-
-      setEvaluating(true);
-      setMicError(null);
-      setQuotaExceeded(false);
-      setEvalResult(null);
-
-      const controller = new AbortController();
-      abortEvalRef.current = controller;
-
-      try {
-        const audioBase64 = await blobToBase64(blob);
-        const cleanMime = (rawMime || blob.type || 'audio/webm').split(';')[0] || 'audio/webm';
-
-        const resp = await fetch('/api/evaluate-tajwid', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            targetArabic: activeAyat.arabic,
-            audioBase64,
-            mimeType: cleanMime,
-            surahName,
-            ayatNumber: activeAyat.numberInSurah,
-          }),
-        });
-
-        const data = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          code?: string;
-          error?: string;
-          result?: TajwidEvalResult;
-        } | null;
-
-        if (!resp.ok || !data?.ok || !data.result) {
-          const isQuota = resp.status === 429 || data?.code === 'QUOTA_EXCEEDED';
-          setQuotaExceeded(isQuota);
-          if (!isQuota) sfx.playerHurt();
-          setMicError(
-            data?.error ?? 'Penilai makhroj & tajwid tidak dapat dihubungi. Coba rekam ulang.'
-          );
-          return;
-        }
-
-        const result = data.result;
-        setEvalResult(result);
-        setMatchedIndices(result.matchedWordIndices);
-
-        if (result.passed) {
-          handleAyatPassed();
-        } else {
-          sfx.playerHurt();
-        }
-      } catch (err: unknown) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
-        sfx.playerHurt();
-        setMicError('Koneksi terputus saat menilai makhroj & tajwid. Silakan coba lagi.');
-      } finally {
-        if (abortEvalRef.current === controller) {
-          abortEvalRef.current = null;
-        }
-        setEvaluating(false);
-      }
-    },
-    [activeAyat, surahName, handleAyatPassed]
-  );
-
-  const stopAndSubmitRecording = useCallback(
-    (discard = false) => {
-      clearVad();
-      clearRecTimer();
-      const rec = mediaRecorderRef.current;
-      if (rec && rec.state !== 'inactive') {
-        discardRecordingRef.current = discard;
-        try {
-          rec.stop();
-        } catch {
-          releaseStream();
-          setRecording(false);
-        }
-      } else {
-        releaseStream();
-        setRecording(false);
-      }
-    },
-    [clearVad, clearRecTimer, releaseStream]
-  );
-
-  const startRecording = useCallback(async () => {
-    if (evaluating || ayatVerified) return;
-    if (!canRecordAudio()) {
-      setMicError('Browser ini belum mendukung rekaman mikrofon. Gunakan tab Susun.');
-      setInputMode('tap');
+  const finalizeLocalEvaluation = useCallback(() => {
+    if (!activeAyat) return;
+    const rawCandidateList = Array.from(
+      new Set([...finalCandidatesRef.current, bestTranscriptRef.current].filter((s) => s.trim().length > 0))
+    );
+    if (rawCandidateList.length === 0) {
+      setMicError('Belum terdengar bacaan Arab. Ketuk mic lalu lafalkan ayat dengan jelas.');
       return;
     }
 
+    const durationSec = speechStartedAtRef.current
+      ? Math.max(0.4, (Date.now() - speechStartedAtRef.current) / 1000)
+      : Math.max(0.4, (Date.now() - listenStartedAtRef.current) / 1000);
+
+    // Pick the alternative transcript with the highest local score against target ayat
+    let bestScore = scoreLocalRecitation(
+      activeAyat.arabic,
+      rawCandidateList[0],
+      durationSec,
+      safeMinPassPct
+    );
+    for (let i = 1; i < rawCandidateList.length; i++) {
+      const candidate = scoreLocalRecitation(
+        activeAyat.arabic,
+        rawCandidateList[i],
+        durationSec,
+        safeMinPassPct
+      );
+      if (candidate.overallScore > bestScore.overallScore) {
+        bestScore = candidate;
+      }
+    }
+
+    setEvalResult(bestScore);
+    setLiveTranscript(bestScore.heardArabic);
+    setMatchedIndices(bestScore.matchedWordIndices);
+
+    if (bestScore.passed) {
+      handleAyatPassed();
+    } else {
+      sfx.playerHurt();
+    }
+  }, [activeAyat, handleAyatPassed, safeMinPassPct]);
+
+  const startListening = useCallback(() => {
+    if (ayatVerified || !activeAyat) return;
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (!SpeechCtor) {
+      setMicError(
+        'Browser ini belum mendukung pengenalan suara otomatis. Silakan gunakan tombol "Pakai Mode Susun".'
+      );
+      setSuggestSusun(true);
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setMicError(
+        'Perangkat sedang offline. Pengenalan suara browser butuh koneksi ringan — gunakan "Pakai Mode Susun".'
+      );
+      setSuggestSusun(true);
+      return;
+    }
+
+    stopAyatAudio();
+    stopRecognition(true);
+
     setMicError(null);
-    setQuotaExceeded(false);
+    setSuggestSusun(false);
     setEvalResult(null);
+    setLiveTranscript('');
     setMatchedIndices([]);
-    chunksRef.current = [];
-    discardRecordingRef.current = false;
-    noSpeechAutoRef.current = false;
+    finalCandidatesRef.current = [];
+    bestTranscriptRef.current = '';
+    speechStartedAtRef.current = null;
+    lastResultAtRef.current = null;
+    listenStartedAtRef.current = Date.now();
+    discardOnEndRef.current = false;
+    hadFatalErrorRef.current = false;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      mediaStreamRef.current = stream;
+      const rec = new SpeechCtor();
+      rec.lang = 'ar-SA';
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 3;
 
-      const mimeType = pickSupportedMimeType();
-      recMimeRef.current = mimeType || 'audio/webm';
-      // Lightweight 24kbps bitrate keeps payload small for faster instant upload & evaluation
-      const recOptions: MediaRecorderOptions = mimeType
-        ? { mimeType, audioBitsPerSecond: 24_000 }
-        : { audioBitsPerSecond: 24_000 };
-      let rec: MediaRecorder;
-      try {
-        rec = new MediaRecorder(stream, recOptions);
-      } catch {
-        rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-      }
-
-      rec.ondataavailable = (event: BlobEvent) => {
-        if (event.data && event.data.size > 0) {
-          chunksRef.current.push(event.data);
+      rec.onresult = (event: SpeechRecognitionEventLike) => {
+        const now = Date.now();
+        if (speechStartedAtRef.current === null) {
+          speechStartedAtRef.current = now - 350;
         }
+        lastResultAtRef.current = now;
+
+        const finalizedParts: string[] = [];
+        const altJoined: string[] = ['', '', ''];
+        let interimCombined = '';
+
+        for (let i = 0; i < event.results.length; i++) {
+          const result = event.results[i];
+          const primaryText = result[0]?.transcript?.trim() ?? '';
+          if (result.isFinal) {
+            finalizedParts.push(primaryText);
+            for (let a = 0; a < Math.min(3, result.length); a++) {
+              const altText = result[a]?.transcript?.trim() ?? '';
+              if (altText) altJoined[a] = `${altJoined[a]} ${altText}`.trim();
+            }
+          } else if (primaryText) {
+            interimCombined = `${interimCombined} ${primaryText}`.trim();
+          }
+        }
+
+        const combinedPrimary = `${finalizedParts.join(' ')} ${interimCombined}`.trim();
+        bestTranscriptRef.current = combinedPrimary;
+        finalCandidatesRef.current = altJoined
+          .map((t) => `${t} ${interimCombined}`.trim())
+          .filter((t) => t.length > 0);
+
+        setLiveTranscript(combinedPrimary);
+
+        // Real-time word highlight feedback while reciting
+        const durSoFar = Math.max(0.5, (now - (speechStartedAtRef.current ?? now)) / 1000);
+        const liveScore = scoreLocalRecitation(
+          activeAyat.arabic,
+          combinedPrimary,
+          durSoFar,
+          safeMinPassPct
+        );
+        setMatchedIndices(liveScore.matchedWordIndices);
       };
 
-      rec.onstop = () => {
-        clearVad();
-        clearRecTimer();
-        releaseStream();
-        mediaRecorderRef.current = null;
-        setRecording(false);
-        const shouldDiscard = discardRecordingRef.current;
-        const timedOutNoSpeech = noSpeechAutoRef.current;
-        discardRecordingRef.current = false;
-        noSpeechAutoRef.current = false;
-        const finalMime = rec.mimeType || recMimeRef.current || 'audio/webm';
-        const blob = new Blob(chunksRef.current, { type: finalMime });
-        chunksRef.current = [];
-        setRecordingSec(0);
-        if (timedOutNoSpeech) {
-          setMicError('Belum terdengar bacaan. Ketuk mic lalu langsung lafalkan ayat.');
+      rec.onerror = (event: SpeechRecognitionErrorEventLike) => {
+        const code = event.error;
+        if (code === 'aborted') return;
+        if (code === 'no-speech') {
+          if (!bestTranscriptRef.current.trim()) {
+            hadFatalErrorRef.current = true;
+            setMicError('Belum terdengar suara. Tekan tombol mic lalu lafalkan ayat dengan jelas.');
+          }
           return;
         }
-        if (!shouldDiscard) {
-          void evaluateAudioBlob(blob, finalMime);
+        hadFatalErrorRef.current = true;
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setMicError(
+            'Izin mikrofon ditolak atau diblokir browser. Izinkan mic di pengaturan browser atau pakai Mode Susun.'
+          );
+          setSuggestSusun(true);
+        } else if (code === 'audio-capture') {
+          setMicError(
+            'Mikrofon tidak ditemukan di perangkat ini. Silakan lanjutkan lewat tombol "Pakai Mode Susun".'
+          );
+          setSuggestSusun(true);
+        } else if (code === 'network') {
+          setMicError(
+            'Layanan suara browser tidak terjangkau (offline/jaringan). Lanjutkan dengan "Pakai Mode Susun".'
+          );
+          setSuggestSusun(true);
+        } else {
+          setMicError(
+            'Pengenalan suara sedang tidak tersedia di perangkat ini. Silakan pakai Mode Susun.'
+          );
+          setSuggestSusun(true);
         }
       };
 
-      rec.onerror = () => {
-        clearVad();
-        clearRecTimer();
-        releaseStream();
-        mediaRecorderRef.current = null;
-        setRecording(false);
-        setRecordingSec(0);
-        setMicError('Rekaman suara terganggu. Periksa izin mikrofon lalu ulangi.');
+      rec.onend = () => {
+        clearSilenceTimer();
+        recognitionRef.current = null;
+        setListening(false);
+        const wasDiscarded = discardOnEndRef.current;
+        const hadError = hadFatalErrorRef.current;
+        discardOnEndRef.current = false;
+        hadFatalErrorRef.current = false;
+        if (!wasDiscarded && !hadError) {
+          finalizeLocalEvaluation();
+        }
       };
 
-      mediaRecorderRef.current = rec;
-      rec.start(180);
-      setRecording(true);
-      setRecordingSec(0);
+      recognitionRef.current = rec;
+      rec.start();
+      setListening(true);
 
-      const startedAt = Date.now();
-      recTimerRef.current = window.setInterval(() => {
-        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
-        setRecordingSec(elapsed);
-        if (elapsed >= MAX_RECORD_SEC) {
-          stopAndSubmitRecording(false);
+      // Auto-stop right after the player finishes speaking (or hits timeout)
+      const pauseLimitMs = arabicWords.length >= 10 ? 2000 : 1600;
+      silenceIntervalRef.current = window.setInterval(() => {
+        const now = Date.now();
+        const totalElapsed = now - listenStartedAtRef.current;
+        if (totalElapsed >= MAX_LISTEN_MS) {
+          stopRecognition(false);
+          return;
         }
-      }, 250);
-
-      // Voice Activity & Silence Detection (auto-evaluate right when reciting pauses/ends)
-      const AudioCtxCtor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtxCtor) {
-        try {
-          const ctx = new AudioCtxCtor();
-          audioCtxRef.current = ctx;
-          const source = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 512;
-          source.connect(analyser);
-          const samples = new Uint8Array(analyser.fftSize);
-
-          const pauseLimitMs = arabicWords.length >= 10 ? 1500 : 1200;
-          let ambientRms = 0.008;
-          let ambientSamples = 0;
-          let spokeMs = 0;
-          let hasSpoken = false;
-          let silenceStart: number | null = null;
-          let lastFrame = performance.now();
-          let lastUiPush = 0;
-
-          const tickVad = (now: number) => {
-            if (!mediaRecorderRef.current || mediaRecorderRef.current.state !== 'recording') {
-              return;
-            }
-            const dt = Math.min(80, now - lastFrame);
-            lastFrame = now;
-
-            analyser.getByteTimeDomainData(samples);
-            let sumSq = 0;
-            for (let i = 0; i < samples.length; i++) {
-              const norm = (samples[i] - 128) / 128;
-              sumSq += norm * norm;
-            }
-            const rms = Math.sqrt(sumSq / samples.length);
-            const elapsedMs = Date.now() - startedAt;
-
-            // Calibrate room noise during the first 280ms
-            if (!hasSpoken && elapsedMs < 280) {
-              ambientSamples += 1;
-              ambientRms += (rms - ambientRms) / ambientSamples;
-            }
-
-            const speechThreshold = Math.max(BASE_SPEECH_RMS, ambientRms * 2.5);
-            const isSpeakingNow = rms >= speechThreshold;
-
-            if (isSpeakingNow) {
-              spokeMs += dt;
-              silenceStart = null;
-              if (!hasSpoken && spokeMs >= 260) {
-                hasSpoken = true;
-                setSpeechDetected(true);
-              }
-            } else if (hasSpoken) {
-              if (silenceStart === null) {
-                silenceStart = now;
-              }
-              const silenceMs = now - silenceStart;
-              if (silenceMs >= pauseLimitMs) {
-                // Immediately stop & evaluate when the player finishes speaking
-                stopAndSubmitRecording(false);
-                return;
-              }
-              if (now - lastUiPush >= 70) {
-                setPauseProgress(Math.min(1, silenceMs / pauseLimitMs));
-              }
-            } else if (elapsedMs >= NO_SPEECH_TIMEOUT_MS) {
-              noSpeechAutoRef.current = true;
-              stopAndSubmitRecording(true);
-              return;
-            }
-
-            if (now - lastUiPush >= 70) {
-              lastUiPush = now;
-              const scaled = Math.min(1, Math.max(0, (rms - ambientRms * 0.8) / 0.14));
-              setVoiceLevel(scaled);
-              if (isSpeakingNow || !hasSpoken) {
-                setPauseProgress(0);
-              }
-            }
-
-            vadRafRef.current = window.requestAnimationFrame(tickVad);
-          };
-
-          vadRafRef.current = window.requestAnimationFrame(tickVad);
-        } catch {
-          // VAD unavailable on this browser; manual stop still works cleanly
+        if (lastResultAtRef.current !== null) {
+          const idleMs = now - lastResultAtRef.current;
+          setPauseProgress(Math.min(1, idleMs / pauseLimitMs));
+          if (idleMs >= pauseLimitMs) {
+            stopRecognition(false);
+          }
+        } else if (totalElapsed >= NO_SPEECH_TIMEOUT_MS) {
+          hadFatalErrorRef.current = true;
+          stopRecognition(true);
+          setMicError('Belum terdengar bacaan Arab. Ketuk mic lalu langsung lafalkan ayat.');
         }
-      }
+      }, 120);
     } catch {
-      clearVad();
-      releaseStream();
-      setMicError('Izin mikrofon ditolak atau tidak tersedia. Aktifkan izin mic atau pilih tab Susun.');
+      clearSilenceTimer();
+      recognitionRef.current = null;
+      setListening(false);
+      setMicError(
+        'Gagal mengaktifkan pengenalan suara di perangkat ini. Gunakan tombol "Pakai Mode Susun".'
+      );
+      setSuggestSusun(true);
     }
   }, [
-    evaluating,
     ayatVerified,
+    activeAyat,
     arabicWords.length,
-    clearVad,
-    clearRecTimer,
-    releaseStream,
-    evaluateAudioBlob,
-    stopAndSubmitRecording,
+    stopRecognition,
+    clearSilenceTimer,
+    finalizeLocalEvaluation,
   ]);
 
   const toggleVoice = () => {
-    if (evaluating || ayatVerified) return;
+    if (ayatVerified) return;
     stopAyatAudio();
-    if (recording) {
-      stopAndSubmitRecording(false);
+    if (listening) {
+      stopRecognition(false);
     } else {
-      void startRecording();
+      startListening();
     }
   };
 
@@ -601,8 +485,8 @@ export function RecitationModal({
       stopAyatAudio();
       return;
     }
-    if (recording) {
-      stopAndSubmitRecording(true);
+    if (listening) {
+      stopRecognition(true);
     }
     playAyatAudio(surahNumber, activeAyat.numberInSurah, setAudioState);
   };
@@ -614,9 +498,9 @@ export function RecitationModal({
   useEffect(() => {
     return () => {
       stopAyatAudio();
-      cancelRecordingAndEval();
+      stopRecognition(true);
     };
-  }, [cancelRecordingAndEval]);
+  }, [stopRecognition]);
 
   // Reset timer whenever active ayat changes in gate mode
   useEffect(() => {
@@ -625,9 +509,9 @@ export function RecitationModal({
     lastTickSecRef.current = null;
   }, [mode, currentIdx, ayatDurationSec]);
 
-  // Countdown tick (pauses while server is evaluating recitation audio)
+  // Countdown tick for gate mode
   useEffect(() => {
-    if (mode !== 'gate' || ayatVerified || evaluating) return;
+    if (mode !== 'gate' || ayatVerified) return;
     const id = window.setInterval(() => {
       setTimeLeft((prev) => {
         const next = Math.max(0, +(prev - 0.1).toFixed(1));
@@ -640,13 +524,13 @@ export function RecitationModal({
       });
     }, 100);
     return () => window.clearInterval(id);
-  }, [mode, currentIdx, ayatVerified, evaluating]);
+  }, [mode, currentIdx, ayatVerified]);
 
   // Timeout resets back to Ayat 1 at stage gate
   useEffect(() => {
-    if (mode !== 'gate' || ayatVerified || evaluating || timeLeft > 0) return;
+    if (mode !== 'gate' || ayatVerified || timeLeft > 0) return;
     sfx.timerFail();
-    cancelRecordingAndEval();
+    stopRecognition(true);
     advancingRef.current = false;
     setTimeoutNotice(
       `Waktu habis di Ayat ${activeAyat?.numberInSurah ?? currentIdx + 1}! Mengulang otomatis dari Ayat 1...`
@@ -654,15 +538,16 @@ export function RecitationModal({
     setCurrentIdx(0);
     setCompletedIdxSet([]);
     setEvalResult(null);
+    setLiveTranscript('');
     setMatchedIndices([]);
     setTappedOrder([]);
     setWrongTile(null);
     setMicError(null);
-    setQuotaExceeded(false);
+    setSuggestSusun(false);
     const firstWords = ayatItems[0] ? splitArabicWords(ayatItems[0].arabic).length : 3;
     setTimeLeft(Math.max(18, Math.round(firstWords * 5.2)));
     lastTickSecRef.current = null;
-  }, [mode, ayatVerified, evaluating, timeLeft, cancelRecordingAndEval, activeAyat, currentIdx, ayatItems]);
+  }, [mode, ayatVerified, timeLeft, stopRecognition, activeAyat, currentIdx, ayatItems]);
 
   useEffect(() => {
     if (!timeoutNotice) return;
@@ -690,13 +575,21 @@ export function RecitationModal({
   };
 
   const handleReset = () => {
-    cancelRecordingAndEval();
+    stopRecognition(true);
     setEvalResult(null);
+    setLiveTranscript('');
     setMatchedIndices([]);
     setTappedOrder([]);
     setWrongTile(null);
     setMicError(null);
-    setQuotaExceeded(false);
+    setSuggestSusun(false);
+  };
+
+  const switchToSusun = () => {
+    stopRecognition(true);
+    setMicError(null);
+    setSuggestSusun(false);
+    setInputMode('tap');
   };
 
   const matchRatio =
@@ -741,19 +634,13 @@ export function RecitationModal({
               <div className="ml-1 flex items-center gap-1.5 rounded-full border border-[#d9a441]/40 bg-[#0b1120] px-2 py-0.5">
                 <Clock
                   className={`h-3 w-3 ${
-                    evaluating
-                      ? 'text-[#60a5fa]'
-                      : timeLeft <= 5
-                      ? 'text-[#f87171]'
-                      : 'text-[#6ee7b7]'
+                    timeLeft <= 5 ? 'text-[#f87171]' : 'text-[#6ee7b7]'
                   }`}
                 />
                 <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-[#1e293b] sm:block">
                   <div
                     className={`h-full transition-all duration-100 ${
-                      evaluating
-                        ? 'bg-[#3b82f6]'
-                        : timeLeft <= 5
+                      timeLeft <= 5
                         ? 'bg-[#ef4444]'
                         : timeLeft <= ayatDurationSec * 0.45
                         ? 'bg-[#f59e0b]'
@@ -766,16 +653,14 @@ export function RecitationModal({
                 </div>
                 <span
                   className={`text-[11px] font-bold tabular-nums ${
-                    evaluating
-                      ? 'text-[#93c5fd]'
-                      : timeLeft <= 5
+                    timeLeft <= 5
                       ? 'text-[#f87171]'
                       : timeLeft <= ayatDurationSec * 0.45
                       ? 'text-[#fbbf24]'
                       : 'text-[#6ee7b7]'
                   }`}
                 >
-                  {evaluating ? 'Jeda' : `${Math.ceil(timeLeft)}d`}
+                  {Math.ceil(timeLeft)}d
                 </span>
               </div>
             )}
@@ -793,14 +678,11 @@ export function RecitationModal({
                     : 'text-[#cbd5e1] hover:text-white'
                 }`}
               >
-                Tajwid
+                Suara
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  cancelRecordingAndEval();
-                  setInputMode('tap');
-                }}
+                onClick={switchToSusun}
                 className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors ${
                   inputMode === 'tap'
                     ? 'bg-[#f5c451] text-[#141a24]'
@@ -823,7 +705,7 @@ export function RecitationModal({
             <button
               type="button"
               onClick={() => {
-                cancelRecordingAndEval();
+                stopRecognition(true);
                 onCancel();
               }}
               aria-label="Tutup"
@@ -838,7 +720,7 @@ export function RecitationModal({
         <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-2 sm:p-2.5 landscape:grid landscape:grid-cols-[1.22fr_0.78fr] landscape:gap-2.5">
           {/* LEFT PANE: Warm Parchment Verse Card */}
           <div className="flex min-h-0 flex-col justify-between overflow-hidden rounded-xl border border-[#d9a441]/55 bg-[#fbf4e4] px-3 py-2 text-center text-[#1f1b16] shadow-inner sm:px-4 sm:py-2.5">
-            {/* Top row inside verse card: Ayat number + sequence chips */}
+            {/* Top row inside verse card: Ayat number + CDN murottal + Tajwid hint badges */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b border-[#d9a441]/25 pb-1">
               <div className="flex items-center gap-1.5">
                 <span className="text-[11px] font-bold text-[#92400e] tabular-nums">
@@ -928,22 +810,21 @@ export function RecitationModal({
               </div>
             )}
 
-            {/* Arabic words with makhroj/tajwid emerald or amber underline highlight */}
+            {/* Arabic words with live emerald match & amber unmatched highlights */}
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto py-1">
               <div
                 className={`font-arabic flex flex-wrap items-center justify-center gap-x-2 gap-y-1 ${arabicSizeClass}`}
               >
                 {arabicWords.map((w, idx) => {
                   const matched = matchedIndices.includes(idx);
-                  const issueTip = issueNoteByWordIdx.get(idx);
+                  const missing = inputMode === 'voice' && missingWordSet.has(idx);
                   return (
                     <span
                       key={`${currentIdx}-${idx}`}
-                      title={issueTip}
                       className={`rounded px-1 transition-colors duration-150 ${
-                        matched && !issueTip
+                        matched
                           ? 'bg-[#10b981]/25 text-[#065f46]'
-                          : issueTip && inputMode === 'voice'
+                          : missing
                           ? 'bg-[#fef3c7] text-[#92400e] underline decoration-[#d97706] decoration-2 underline-offset-4'
                           : inputMode === 'tap'
                           ? 'text-[#cbd5e1]'
@@ -974,33 +855,29 @@ export function RecitationModal({
             )}
           </div>
 
-          {/* RIGHT PANE: Audio Recording & Makhroj/Tajwid Grading OR Tap Tiles */}
+          {/* RIGHT PANE: Local Web Speech API Recitation OR Mode Susun Tiles */}
           <div className="flex min-h-0 flex-col items-center justify-center overflow-hidden rounded-xl border border-[#d9a441]/30 bg-[#0b1120] p-2.5 sm:p-3">
             {inputMode === 'voice' ? (
               <div className="flex h-full w-full flex-col items-center justify-between gap-1.5 overflow-hidden">
-                {/* Mic / Stop / Evaluating Control */}
+                {/* Mic / Stop Control */}
                 <div className="flex shrink-0 flex-col items-center gap-1 pt-0.5">
                   <div className="relative flex items-center justify-center">
-                    {recording && (
+                    {listening && (
                       <span className="animate-pulse-ring absolute h-[74px] w-[74px] rounded-full bg-[#ef4444]/45" />
                     )}
                     <button
                       type="button"
-                      disabled={evaluating || ayatVerified}
+                      disabled={ayatVerified}
                       onClick={toggleVoice}
                       className={`relative z-10 flex h-[72px] w-[72px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-full font-bold shadow-lg transition-transform active:scale-95 disabled:cursor-not-allowed disabled:opacity-80 landscape:h-[78px] landscape:w-[78px] ${
-                        evaluating
-                          ? 'bg-[#2563eb] text-white'
-                          : recording
+                        listening
                           ? 'bg-[#ef4444] text-white'
                           : ayatVerified
                           ? 'bg-[#10b981] text-[#052e16]'
                           : 'bg-[#f5c451] text-[#141a24] hover:bg-[#fde073]'
                       }`}
                     >
-                      {evaluating ? (
-                        <Loader2 className="h-6 w-6 animate-spin" />
-                      ) : recording ? (
+                      {listening ? (
                         <Square className="h-6 w-6 fill-current" />
                       ) : ayatVerified ? (
                         <Check className="h-7 w-7" />
@@ -1008,39 +885,13 @@ export function RecitationModal({
                         <Mic className="h-6 w-6" />
                       )}
                       <span className="text-[9px] font-extrabold leading-none">
-                        {evaluating
-                          ? 'Menilai...'
-                          : recording
-                          ? speechDetected
-                            ? 'Dengar...'
-                            : 'Siap...'
-                          : ayatVerified
-                          ? 'Tepat!'
-                          : 'Lafalkan'}
+                        {listening ? 'Henti' : ayatVerified ? 'Tepat!' : 'Lafalkan'}
                       </span>
                     </button>
                   </div>
 
-                  {/* Compact live voice level bars while listening */}
-                  {recording && (
-                    <div className="flex h-3.5 items-end justify-center gap-0.5">
-                      {[0.45, 0.85, 1, 0.78, 0.5].map((weight, idx) => {
-                        const h = Math.max(22, Math.min(100, Math.round(voiceLevel * weight * 125)));
-                        return (
-                          <span
-                            key={idx}
-                            className={`w-1 rounded-full transition-all duration-75 ${
-                              pauseProgress > 0.15 ? 'bg-[#fbbf24]' : 'bg-[#34d399]'
-                            }`}
-                            style={{ height: `${h}%` }}
-                          />
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Auto-evaluate pause progress bar */}
-                  {recording && pauseProgress > 0.08 && (
+                  {/* Auto-finish pause progress bar */}
+                  {listening && pauseProgress > 0.08 && (
                     <div className="h-1 w-24 overflow-hidden rounded-full bg-[#1e293b]">
                       <div
                         className="h-full bg-[#fbbf24] transition-all duration-75"
@@ -1050,46 +901,54 @@ export function RecitationModal({
                   )}
 
                   <p className="text-center text-[10px] text-[#94a3b8]">
-                    {evaluating
-                      ? 'Menilai makhroj & tajwid secepatnya...'
-                      : recording
-                      ? speechDetected
-                        ? pauseProgress > 0.08
-                          ? 'Berhenti terdeteksi · langsung menilai...'
-                          : 'Otomatis menilai saat Anda berhenti'
-                        : 'Silakan mulai melafalkan ayat...'
-                      : 'Ketuk mic lalu baca — otomatis dinilai saat berhenti'}
+                    {listening
+                      ? pauseProgress > 0.08
+                        ? 'Jeda terdeteksi · langsung dinilai...'
+                        : 'Mendengarkan langsung di perangkat (ar-SA)...'
+                      : 'Ketuk mic lalu baca · dinilai otomatis di perangkat'}
                   </p>
                 </div>
 
-                {/* Compact Makhroj / Tajwid / Total Score Strip */}
-                {evalResult ? (
+                {/* Live Arabic transcript preview while listening */}
+                {listening && (
+                  <div className="w-full rounded-lg border border-white/10 bg-[#121a2d] px-2.5 py-2 text-center">
+                    <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#94a3b8]">
+                      Suara Terdengar
+                    </div>
+                    <div className="font-arabic line-clamp-2 min-h-[26px] text-base text-[#fef3c7]">
+                      {liveTranscript || '…'}
+                    </div>
+                  </div>
+                )}
+
+                {/* Local Evaluation Result Strip */}
+                {!listening && evalResult ? (
                   <div className="flex min-h-0 w-full flex-1 flex-col justify-center gap-1.5 overflow-hidden">
                     <div className="grid shrink-0 grid-cols-3 gap-1.5 rounded-lg border border-white/10 bg-[#121a2d] px-2 py-1.5 text-center">
                       <div>
                         <div className="text-[9px] font-semibold uppercase tracking-wide text-[#94a3b8]">
-                          Makhroj
+                          Lafadz
                         </div>
                         <div
                           className={`text-sm font-extrabold tabular-nums ${scoreTone(
-                            evalResult.makhrojScore,
-                            75
+                            evalResult.lafadzScore,
+                            safeLafadzPassPct
                           )}`}
                         >
-                          {evalResult.makhrojScore}%
+                          {evalResult.lafadzScore}%
                         </div>
                       </div>
                       <div className="border-x border-white/10">
                         <div className="text-[9px] font-semibold uppercase tracking-wide text-[#94a3b8]">
-                          Tajwid
+                          Tempo
                         </div>
                         <div
                           className={`text-sm font-extrabold tabular-nums ${scoreTone(
-                            evalResult.tajwidScore,
-                            75
+                            evalResult.tempoScore,
+                            safeMinPassPct
                           )}`}
                         >
-                          {evalResult.tajwidScore}%
+                          {evalResult.tempoScore}%
                         </div>
                       </div>
                       <div>
@@ -1099,13 +958,25 @@ export function RecitationModal({
                         <div
                           className={`text-sm font-extrabold tabular-nums ${scoreTone(
                             evalResult.overallScore,
-                            78
+                            safeMinPassPct
                           )}`}
                         >
                           {evalResult.overallScore}%
                         </div>
                       </div>
                     </div>
+
+                    {/* Recognized Arabic transcript */}
+                    {evalResult.heardArabic && (
+                      <div className="shrink-0 rounded-md border border-white/10 bg-[#121a2d] px-2 py-1 text-center">
+                        <div className="text-[9px] font-semibold text-[#94a3b8]">
+                          Terdengar di Mikrofon
+                        </div>
+                        <div className="font-arabic line-clamp-2 text-sm text-[#fde68a]">
+                          {evalResult.heardArabic}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Short verdict */}
                     <p
@@ -1118,7 +989,7 @@ export function RecitationModal({
                       {evalResult.summaryId}
                     </p>
 
-                    {/* Specific makhroj / tajwid corrections */}
+                    {/* Specific unmatched word / tempo feedback */}
                     {evalResult.issues.length > 0 && (
                       <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5">
                         {evalResult.issues.slice(0, 3).map((issue, idx) => (
@@ -1143,44 +1014,33 @@ export function RecitationModal({
                     )}
                   </div>
                 ) : (
-                  <div className="flex w-full flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/15 bg-[#121a2d]/60 px-2.5 py-2 text-center">
-                    <div className="text-[10px] font-bold text-[#fde68a]">
-                      Standar Lulus: Makhroj ≥75 · Tajwid ≥75 · Total ≥78
+                  !listening && (
+                    <div className="flex w-full flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-white/15 bg-[#121a2d]/60 px-2.5 py-2 text-center">
+                      <div className="text-[10px] font-bold text-[#fde68a]">
+                        Penilaian Lokal Perangkat (Tanpa Kuota)
+                      </div>
+                      <p className="text-[10px] leading-snug text-[#94a3b8]">
+                        Standar lulus ramah anak: Lafadz ≥{safeLafadzPassPct}% · Total ≥
+                        {safeMinPassPct}%. Kata yang cocok langsung berubah hijau saat Anda
+                        melafalkan.
+                      </p>
                     </div>
-                    <p className="text-[10px] leading-snug text-[#94a3b8]">
-                      Cek otomatis huruf tertukar (ص/س، ض/د، ط/ت، ح/ه، ع/ء، ق/ك), panjang mad,
-                      ghunnah, ikhfa, idgham &amp; qalqalah.
-                    </p>
-                  </div>
+                  )
                 )}
 
-                {(micError || !micSupported) && (
-                  <div
-                    className={`flex shrink-0 flex-col gap-1.5 rounded-md border px-2 py-1.5 text-[10px] ${
-                      quotaExceeded
-                        ? 'border-[#f59e0b]/50 bg-[#78350f]/45 text-[#fde68a]'
-                        : 'border-[#ef4444]/40 bg-[#7f1d1d]/35 text-[#fecaca]'
-                    }`}
-                  >
+                {(micError || !speechSupported) && (
+                  <div className="flex shrink-0 flex-col gap-1.5 rounded-md border border-[#f59e0b]/50 bg-[#78350f]/45 px-2 py-1.5 text-[10px] text-[#fde68a]">
                     <div className="flex items-start gap-1.5">
-                      <AlertCircle
-                        className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
-                          quotaExceeded ? 'text-[#fbbf24]' : 'text-[#f87171]'
-                        }`}
-                      />
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
                       <span className="line-clamp-3 leading-snug">
-                        {micError ?? 'Mikrofon tidak didukung di browser ini. Pilih tab Susun.'}
+                        {micError ??
+                          'Browser ini belum mendukung Web Speech API bahasa Arab. Gunakan Mode Susun untuk melanjutkan.'}
                       </span>
                     </div>
-                    {quotaExceeded && (
+                    {(suggestSusun || !speechSupported) && (
                       <button
                         type="button"
-                        onClick={() => {
-                          cancelRecordingAndEval();
-                          setQuotaExceeded(false);
-                          setMicError(null);
-                          setInputMode('tap');
-                        }}
+                        onClick={switchToSusun}
                         className="w-full cursor-pointer rounded-md bg-[#f5c451] px-2 py-1 text-[10px] font-extrabold text-[#141a24] transition-colors hover:bg-[#fde073] active:scale-[0.98]"
                       >
                         Pakai Mode Susun
@@ -1233,8 +1093,8 @@ export function RecitationModal({
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#f5c451]" />
             <span className="truncate">
               {mode === 'gate'
-                ? 'Hafalkan dengan makhroj & tajwid benar sebelum waktu habis'
-                : nextWeaponHint ?? 'Lafalkan sesuai makhroj & tajwid untuk membuka jalan'}
+                ? 'Hafalkan dengan jelas sebelum waktu habis'
+                : nextWeaponHint ?? 'Lafalkan ayat untuk membuka jalan'}
             </span>
           </div>
 

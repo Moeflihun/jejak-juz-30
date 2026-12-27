@@ -44,13 +44,74 @@ service cloud.firestore {
           'bankName', 'accountNumber', 'accountHolder', 'priceIdr', 'whatsapp', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'bankName', 'accountNumber', 'accountHolder', 'priceIdr', 'whatsapp', 'updatedAt'
+          'bankName', 'accountNumber', 'accountHolder', 'priceIdr', 'whatsapp', 'waTemplate', 'updatedAt'
         ])
         && data.bankName is string && data.bankName.size() >= 2 && data.bankName.size() <= 60
         && data.accountNumber is string && data.accountNumber.size() <= 40
         && data.accountHolder is string && data.accountHolder.size() <= 80
         && data.priceIdr is number && data.priceIdr >= 1000 && data.priceIdr <= 10000000
         && data.whatsapp is string && data.whatsapp.size() <= 24
+        && (!('waTemplate' in data) || (data.waTemplate is string && data.waTemplate.size() <= 800))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidWeaponConfig(w) {
+      return w is map
+        && w.keys().hasAll(['name', 'damage', 'cooldown', 'rangeOrSpeed', 'description'])
+        && w.keys().hasOnly(['name', 'damage', 'cooldown', 'rangeOrSpeed', 'description'])
+        && w.name is string && w.name.size() >= 1 && w.name.size() <= 40
+        && w.damage is number && w.damage >= 1 && w.damage <= 1000
+        && w.cooldown is number && w.cooldown >= 0.05 && w.cooldown <= 5
+        && w.rangeOrSpeed is number && w.rangeOrSpeed >= 0.5 && w.rangeOrSpeed <= 120
+        && w.description is string && w.description.size() <= 160;
+    }
+
+    function isValidGameConfig(data) {
+      return data.keys().hasAll([
+          'trialMinutes',
+          'healPerAyatPercent',
+          'minRecitationPassPct',
+          'playerHpMult',
+          'playerDamageMult',
+          'enemyHpMult',
+          'enemyDamageMult',
+          'dragonShieldMult',
+          'maintenanceMode',
+          'liveAnnouncement',
+          'weapons',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'trialMinutes',
+          'healPerAyatPercent',
+          'minRecitationPassPct',
+          'playerHpMult',
+          'playerDamageMult',
+          'enemyHpMult',
+          'enemyDamageMult',
+          'dragonShieldMult',
+          'maintenanceMode',
+          'liveAnnouncement',
+          'weapons',
+          'updatedAt'
+        ])
+        && data.trialMinutes is number && data.trialMinutes >= 1 && data.trialMinutes <= 10080
+        && data.healPerAyatPercent is number && data.healPerAyatPercent >= 0 && data.healPerAyatPercent <= 100
+        && data.minRecitationPassPct is number && data.minRecitationPassPct >= 30 && data.minRecitationPassPct <= 100
+        && data.playerHpMult is number && data.playerHpMult >= 0.25 && data.playerHpMult <= 10
+        && data.playerDamageMult is number && data.playerDamageMult >= 0.25 && data.playerDamageMult <= 10
+        && data.enemyHpMult is number && data.enemyHpMult >= 0.25 && data.enemyHpMult <= 10
+        && data.enemyDamageMult is number && data.enemyDamageMult >= 0.25 && data.enemyDamageMult <= 10
+        && data.dragonShieldMult is number && data.dragonShieldMult >= 0.25 && data.dragonShieldMult <= 10
+        && data.maintenanceMode is bool
+        && data.liveAnnouncement is string && data.liveAnnouncement.size() <= 240
+        && data.weapons is map
+        && data.weapons.keys().hasAll(['pisau', 'pedang', 'panah', 'pistol'])
+        && data.weapons.keys().hasOnly(['pisau', 'pedang', 'panah', 'pistol'])
+        && isValidWeaponConfig(data.weapons.pisau)
+        && isValidWeaponConfig(data.weapons.pedang)
+        && isValidWeaponConfig(data.weapons.panah)
+        && isValidWeaponConfig(data.weapons.pistol)
         && data.updatedAt == request.time;
     }
 
@@ -66,7 +127,7 @@ service cloud.firestore {
         && data.buyerName is string && data.buyerName.size() >= 2 && data.buyerName.size() <= 80
         && data.buyerContact is string && data.buyerContact.size() >= 5 && data.buyerContact.size() <= 40
         && data.transferRef is string && data.transferRef.size() <= 120
-        && data.amount is number && data.amount == 20000
+        && data.amount is number && data.amount >= 1000 && data.amount <= 10000000
         && isValidDeviceId(data.deviceId)
         && data.deviceLabel is string && data.deviceLabel.size() <= 60
         && data.status in ['pending', 'approved', 'rejected']
@@ -97,24 +158,26 @@ service cloud.firestore {
       allow get: if true;
     }
 
-    // ==================== PAYMENT SETTINGS (BSI INFO) ====================
+    // ==================== APP SETTINGS (PAYMENT + LIVE GAME CONFIG) ====================
     match /appSettings/{settingId} {
-      allow get: if isValidId(settingId) && settingId == 'payment';
+      allow get: if isValidId(settingId) && (settingId == 'payment' || settingId == 'gameConfig');
       allow list: if false;
       allow create, update: if isAdmin()
         && isValidId(settingId)
-        && settingId == 'payment'
-        && isValidPaymentSettings(incoming());
+        && (
+          (settingId == 'payment' && isValidPaymentSettings(incoming()))
+          || (settingId == 'gameConfig' && isValidGameConfig(incoming()))
+        );
       allow delete: if false;
     }
 
-    // ==================== PAYMENT ORDERS (RP 20.000) ====================
+    // ==================== PAYMENT ORDERS ====================
     match /orders/{orderId} {
       // Buyers watch only their own unguessable UUID order doc (length >= 16); list is Admin-only.
       allow get: if isValidId(orderId) && (isAdmin() || orderId.size() >= 16);
       allow list: if isAdmin();
 
-      // Any player can submit a pending Rp 20.000 transfer order
+      // Any player can submit a pending transfer order
       allow create: if isValidId(orderId)
         && orderId.size() >= 16
         && isValidOrderSchema(incoming())
@@ -178,7 +241,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(code);
     }
 
-    // ==================== ONE-TIME 24-HOUR FREE TRIAL PER DEVICE ====================
+    // ==================== ONE-TIME FREE TRIAL PER DEVICE ====================
     function isValidTrialSchema(data) {
       return data.keys().hasAll(['deviceId', 'deviceLabel', 'startedAt'])
         && data.keys().hasOnly(['deviceId', 'deviceLabel', 'startedAt'])

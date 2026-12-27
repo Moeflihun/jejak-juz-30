@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { sfx } from '../audio/sfx';
 import type { AyatCheckpoint } from '../data/juz30';
+import { DEFAULT_GAME_CONFIG, type GameConfig } from '../firebase/gameConfigService';
 import type {
   EnemyKind,
   GamePhase,
@@ -23,7 +24,9 @@ import {
   createPortalGateMesh,
   createSawTrapMesh,
   createSpikeTrapMesh,
+  disposeEnemySpriteTexCache,
   type EnemyRig,
+  type EnemySpriteTexCache,
   type PlayerRig,
 } from './models3d';
 import {
@@ -31,6 +34,12 @@ import {
   disposePBRSet,
   type PBRTextureSet,
 } from './pbrTextures';
+import {
+  GRAPHICS_PRESETS,
+  probeDeviceCapabilities,
+  type GraphicsPreset,
+  type GraphicsQuality,
+} from '../utils/graphicsQuality';
 
 export interface EngineCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -38,6 +47,7 @@ export interface EngineCallbacks {
   onRequestReciteGate: () => void;
   onEnemyDefeated: (kind: EnemyKind) => void;
   onScoreChange: (score: number) => void;
+  onGraphicsAutoAdjust?: (quality: GraphicsQuality) => void;
 }
 
 interface GroundSpan {
@@ -151,14 +161,22 @@ interface Enemy3D {
   stateTimer: number;
   cooldown: number;
   hitFlash: number;
+  shootAnimTimer: number;
   animTime: number;
   alive: boolean;
   fireCooldown: number;
   targetX: number;
   targetY: number;
+  chasing: boolean;
   rig: EnemyRig;
   statusSprite: THREE.Sprite;
   lastBadgeKey: string;
+  dodgeCooldown?: number;
+  dodgeTimer?: number;
+  dodgeTargetX?: number;
+  dodgeTargetY?: number;
+  strafeDir?: 1 | -1;
+  strafeTimer?: number;
 }
 
 interface Projectile3D {
@@ -175,6 +193,7 @@ interface Projectile3D {
   gravity?: number;
   spin?: boolean;
   isRock?: boolean;
+  isSprite?: boolean;
 }
 
 interface Particle3D {
@@ -186,6 +205,8 @@ interface Particle3D {
   maxLife: number;
   gravity: number;
   scale0: number;
+  isDust?: boolean;
+  fadeMat?: THREE.MeshBasicMaterial;
 }
 
 interface Slash3D {
@@ -328,10 +349,19 @@ export class GameEngine3D {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private worldGroup: THREE.Group;
-  private pmrem: THREE.PMREMGenerator;
-  private envRT: THREE.WebGLRenderTarget;
+  private pmrem: THREE.PMREMGenerator | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
   private isSoftwareGl: boolean;
   private maxAnisotropy: number;
+  private graphicsQuality: GraphicsQuality;
+  private graphicsPreset: GraphicsPreset;
+  private isManualQuality: boolean;
+  private currentTexSize: 128 | 256;
+  private contextLost = false;
+  private isTabHidden = false;
+  private fpsSampleSum = 0;
+  private fpsSampleCount = 0;
+  private fpsWatchCooldown = 3.0;
 
   // Shared procedural PBR texture library (generated once, reused cleanly across all 37 stages)
   private pbrLib: Record<
@@ -339,6 +369,7 @@ export class GameEngine3D {
     PBRTextureSet
   >;
   private protectedTextures = new Set<THREE.Texture>();
+  private enemySpriteCache: EnemySpriteTexCache = new Map();
 
   private hemiLight: THREE.HemisphereLight;
   private sunLight: THREE.DirectionalLight;
@@ -370,12 +401,17 @@ export class GameEngine3D {
   private slashes: Slash3D[] = [];
 
   private particleGeo = new THREE.BoxGeometry(0.18, 0.18, 0.18);
+  private dustGeo = new THREE.CircleGeometry(0.28, 12);
+  private dustTex: THREE.CanvasTexture | null = null;
   private particleMatCache = new Map<number, THREE.MeshBasicMaterial>();
+  private projectileMatCache = new Map<string, THREE.MeshStandardMaterial>();
+  private rockMatCached: THREE.MeshStandardMaterial | null = null;
   private arrowGeo = new THREE.ConeGeometry(0.12, 0.92, 6);
   private boltGeo = new THREE.SphereGeometry(0.2, 8, 8);
   private emberGeo = new THREE.SphereGeometry(0.32, 10, 10);
   private rockGeo = new THREE.DodecahedronGeometry(0.38, 0);
   private slashGeo = new THREE.RingGeometry(0.55, 1.38, 16, 1, -Math.PI * 0.45, Math.PI * 0.9);
+  private weaponSpriteGeo = new THREE.PlaneGeometry(1, 1);
 
   // Reusable scratch math helpers (zero per-frame allocations)
   private tmpVec = new THREE.Vector3();
@@ -411,6 +447,8 @@ export class GameEngine3D {
   private toastText: string | null = null;
   private toastTimer = 0;
   private armorWarnCooldown = 0;
+  private adminInvincible = false;
+  private gameConfig: GameConfig = DEFAULT_GAME_CONFIG;
 
   // Player state
   private player = {
@@ -442,6 +480,7 @@ export class GameEngine3D {
     shieldActive: false,
     shieldHitCooldown: 0,
   };
+  private collectAnimTimer = 0;
 
   // Input state
   private keys = new Set<string>();
@@ -458,31 +497,52 @@ export class GameEngine3D {
   private onKeyDownBound: (e: KeyboardEvent) => void;
   private onKeyUpBound: (e: KeyboardEvent) => void;
   private onBlurBound: () => void;
+  private onContextLostBound: (e: Event) => void;
+  private onContextRestoredBound: () => void;
+  private onVisibilityBound: () => void;
 
-  constructor(container: HTMLElement, callbacks: EngineCallbacks) {
+  constructor(
+    container: HTMLElement,
+    callbacks: EngineCallbacks,
+    initialQuality?: GraphicsQuality,
+    isManualQuality = false
+  ) {
     this.container = container;
     this.callbacks = callbacks;
 
     const width = Math.max(1, container.clientWidth || window.innerWidth);
     const height = Math.max(1, container.clientHeight || window.innerHeight);
 
-    const tempCanvas = document.createElement('canvas');
-    const gl = tempCanvas.getContext('webgl2') || tempCanvas.getContext('webgl');
-    this.isSoftwareGl = gl ? detectSoftwareGl(gl) : false;
+    const caps = probeDeviceCapabilities();
+    this.isSoftwareGl = caps.isSoftwareGl;
+    this.graphicsQuality = initialQuality ?? caps.recommended;
+    this.graphicsPreset = GRAPHICS_PRESETS[this.graphicsQuality];
+    this.isManualQuality = isManualQuality;
+    this.currentTexSize = this.graphicsPreset.textureSize;
 
+    const useAA = !this.isSoftwareGl && this.graphicsPreset.antialiasOnInit;
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
+      antialias: useAA,
+      powerPreference: this.graphicsQuality === 'low' ? 'low-power' : 'high-performance',
       alpha: false,
+      stencil: false,
     });
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
+    // Also double-check real context in case probe missed software GL
+    if (!this.isSoftwareGl) {
+      this.isSoftwareGl = detectSoftwareGl(this.renderer.getContext());
+    }
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, this.graphicsPreset.pixelRatioCap)
+    );
     this.renderer.setSize(width, height);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    if (!this.isSoftwareGl) {
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.graphicsPreset.shadows !== 'off';
+    if (this.graphicsPreset.shadows === 'soft') {
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    } else if (this.graphicsPreset.shadows === 'basic') {
+      this.renderer.shadowMap.type = THREE.PCFShadowMap;
     }
 
     this.renderer.domElement.style.display = 'block';
@@ -491,61 +551,52 @@ export class GameEngine3D {
     this.renderer.domElement.style.touchAction = 'none';
     this.container.appendChild(this.renderer.domElement);
 
-    this.maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    const devAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.maxAnisotropy = Math.max(1, Math.min(this.graphicsPreset.anisotropyCap, devAniso));
 
-    // Pre-generate PBR procedural textures once for crisp 60 FPS switching across all 6 biomes
-    this.pbrLib = {
-      sandstone: createPBRTextureSet('sandstone', this.maxAnisotropy),
-      stone: createPBRTextureSet('stone', this.maxAnisotropy),
-      wood: createPBRTextureSet('wood', this.maxAnisotropy),
-      ice: createPBRTextureSet('ice', this.maxAnisotropy),
-      grass: createPBRTextureSet('grass', this.maxAnisotropy),
-      metal: createPBRTextureSet('metal', this.maxAnisotropy),
-      water: createPBRTextureSet('water', this.maxAnisotropy),
-      lava: createPBRTextureSet('lava', this.maxAnisotropy),
-    };
-    Object.values(this.pbrLib).forEach((s) => {
-      this.protectedTextures.add(s.map);
-      this.protectedTextures.add(s.normalMap);
-      this.protectedTextures.add(s.roughnessMap);
-    });
+    // Pre-generate PBR procedural textures sized for the device's graphics tier
+    this.pbrLib = this.createPbrLibrary(this.currentTexSize, this.maxAnisotropy);
+    this.registerProtectedPbrTextures();
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x1b2440);
-    this.scene.fog = new THREE.FogExp2(0x262942, 0.009);
+    this.scene.background = new THREE.Color(0x87ceeb);
+    this.scene.fog = new THREE.FogExp2(0xbae6fd, 0.0046);
 
-    this.pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envRT = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
-    this.scene.environment = this.envRT.texture;
+    if (!this.isSoftwareGl && this.graphicsPreset.useEnvironment) {
+      this.ensureEnvironment();
+    }
 
     this.camera = new THREE.PerspectiveCamera(46, width / height, 0.3, 300);
     this.updateCameraFraming(width, height);
     this.camera.position.set(3, 5.4, this.camZ);
     this.camera.lookAt(3, 2.1, 0);
 
-    // Warm/cool 3-point lighting rig with single optimized shadow caster
-    this.hemiLight = new THREE.HemisphereLight(0xffd7a8, 0x452d22, 0.95);
+    // Warm, cheerful sunlit 3-point lighting rig with single optimized shadow caster
+    this.hemiLight = new THREE.HemisphereLight(0xfffbeb, 0x8f6b3e, 1.25);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffd28a, 2.3);
+    this.sunLight = new THREE.DirectionalLight(0xfff2b2, 2.75);
     this.sunLight.position.set(16, 28, 18);
-    if (!this.isSoftwareGl) {
+    this.sunLight.shadow.camera.near = 2;
+    this.sunLight.shadow.camera.far = 82;
+    const d = 26;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.025;
+    if (!this.isSoftwareGl && this.graphicsPreset.shadows !== 'off') {
       this.sunLight.castShadow = true;
-      this.sunLight.shadow.mapSize.set(1024, 1024);
-      this.sunLight.shadow.camera.near = 2;
-      this.sunLight.shadow.camera.far = 82;
-      const d = 26;
-      this.sunLight.shadow.camera.left = -d;
-      this.sunLight.shadow.camera.right = d;
-      this.sunLight.shadow.camera.top = d;
-      this.sunLight.shadow.camera.bottom = -d;
-      this.sunLight.shadow.bias = -0.0005;
-      this.sunLight.shadow.normalBias = 0.025;
+      this.sunLight.shadow.mapSize.set(
+        this.graphicsPreset.shadowMapSize,
+        this.graphicsPreset.shadowMapSize
+      );
     }
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.fillLight = new THREE.DirectionalLight(0x93c5fd, 0.6);
+    this.fillLight = new THREE.DirectionalLight(0xbae6fd, 0.85);
     this.fillLight.position.set(-14, 12, -12);
     this.scene.add(this.fillLight);
 
@@ -556,7 +607,8 @@ export class GameEngine3D {
     // 3D golden-cyan armor shield barrier wrapping Umar when shield button is held
     this.shieldGroup = new THREE.Group();
     this.shieldGroup.visible = false;
-    this.shieldGroup.position.set(0, 1.15, 0);
+    this.shieldGroup.position.set(0, 1.4, 0);
+    this.shieldGroup.scale.setScalar(1.22);
     this.shieldDomeMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
@@ -564,7 +616,7 @@ export class GameEngine3D {
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const dome = new THREE.Mesh(new THREE.SphereGeometry(1.42, 20, 16), this.shieldDomeMat);
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(1.42, 16, 12), this.shieldDomeMat);
     this.shieldGroup.add(dome);
     const ringMat = new THREE.MeshStandardMaterial({
       color: 0xfde047,
@@ -573,7 +625,7 @@ export class GameEngine3D {
       metalness: 0.85,
       roughness: 0.2,
     });
-    this.shieldRing = new THREE.Mesh(new THREE.TorusGeometry(1.44, 0.06, 10, 28), ringMat);
+    this.shieldRing = new THREE.Mesh(new THREE.TorusGeometry(1.44, 0.06, 8, 22), ringMat);
     this.shieldRing.rotation.y = Math.PI / 2;
     this.shieldGroup.add(this.shieldRing);
     this.playerRig.root.add(this.shieldGroup);
@@ -588,11 +640,183 @@ export class GameEngine3D {
       this.virtualRight = false;
       this.virtualShield = false;
     };
+    this.onContextLostBound = (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      if (this.timerId !== null) {
+        clearTimeout(this.timerId);
+        this.timerId = null;
+      }
+      this.showToast('Memulihkan grafik...');
+    };
+    this.onContextRestoredBound = () => {
+      this.contextLost = false;
+      if (this.sunLight.shadow.map) {
+        this.sunLight.shadow.map.dispose();
+        this.sunLight.shadow.map = null;
+      }
+      if (!this.isSoftwareGl && this.graphicsPreset.useEnvironment) {
+        this.disposeEnvironment();
+        this.ensureEnvironment();
+      }
+      this.renderer.shadowMap.needsUpdate = true;
+      this.refreshMaterialShaders();
+      this.lastTs = performance.now();
+      this.scheduleNextFrame();
+    };
+    this.onVisibilityBound = () => {
+      this.isTabHidden = document.hidden;
+      if (!document.hidden && !this.disposed && !this.contextLost) {
+        this.lastTs = performance.now();
+      }
+    };
 
     window.addEventListener('resize', this.onResizeBound);
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
     window.addEventListener('blur', this.onBlurBound);
+    this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLostBound, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestoredBound, false);
+    document.addEventListener('visibilitychange', this.onVisibilityBound);
+  }
+
+  private createPbrLibrary(texSize: 128 | 256, maxAnisotropy: number) {
+    return {
+      sandstone: createPBRTextureSet('sandstone', maxAnisotropy, undefined, texSize),
+      stone: createPBRTextureSet('stone', maxAnisotropy, undefined, texSize),
+      wood: createPBRTextureSet('wood', maxAnisotropy, undefined, texSize),
+      ice: createPBRTextureSet('ice', maxAnisotropy, undefined, texSize),
+      grass: createPBRTextureSet('grass', maxAnisotropy, undefined, texSize),
+      metal: createPBRTextureSet('metal', maxAnisotropy, undefined, texSize),
+      water: createPBRTextureSet('water', maxAnisotropy, undefined, texSize),
+      lava: createPBRTextureSet('lava', maxAnisotropy, undefined, texSize),
+    };
+  }
+
+  private registerProtectedPbrTextures(): void {
+    this.protectedTextures.clear();
+    Object.values(this.pbrLib).forEach((s) => {
+      this.protectedTextures.add(s.map);
+      this.protectedTextures.add(s.normalMap);
+      this.protectedTextures.add(s.roughnessMap);
+    });
+  }
+
+  private ensureEnvironment(): void {
+    if (this.envRT) {
+      this.scene.environment = this.envRT.texture;
+      return;
+    }
+    try {
+      this.pmrem = new THREE.PMREMGenerator(this.renderer);
+      this.envRT = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
+      this.scene.environment = this.envRT.texture;
+    } catch {
+      this.scene.environment = null;
+    }
+  }
+
+  private disposeEnvironment(): void {
+    this.scene.environment = null;
+    if (this.envRT) {
+      this.envRT.dispose();
+      this.envRT = null;
+    }
+    if (this.pmrem) {
+      this.pmrem.dispose();
+      this.pmrem = null;
+    }
+  }
+
+  private refreshMaterialShaders(): void {
+    this.scene.traverse((obj) => {
+      const mat = (obj as THREE.Mesh).material;
+      if (!mat) return;
+      const list = Array.isArray(mat) ? mat : [mat];
+      for (const m of list) {
+        m.needsUpdate = true;
+      }
+    });
+  }
+
+  public getGraphicsQuality(): GraphicsQuality {
+    return this.graphicsQuality;
+  }
+
+  /**
+   * Switches graphics tier (Hemat / Seimbang / Tinggi) live without losing player progress.
+   * Re-flags materials and safely disposes old shadow maps to prevent black shader bugs.
+   */
+  public setGraphicsQuality(quality: GraphicsQuality, isManual = true): void {
+    const preset = GRAPHICS_PRESETS[quality];
+    this.graphicsQuality = quality;
+    this.graphicsPreset = preset;
+    this.isManualQuality = isManual;
+    this.fpsSampleSum = 0;
+    this.fpsSampleCount = 0;
+    this.fpsWatchCooldown = 3.5;
+
+    const dpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, preset.pixelRatioCap);
+    this.renderer.setPixelRatio(dpr);
+    const width = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.renderer.setSize(width, height);
+
+    const shadowsOn = !this.isSoftwareGl && preset.shadows !== 'off';
+    this.renderer.shadowMap.enabled = shadowsOn;
+    this.sunLight.castShadow = shadowsOn;
+    if (shadowsOn) {
+      this.renderer.shadowMap.type =
+        preset.shadows === 'soft' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+      if (
+        this.sunLight.shadow.mapSize.x !== preset.shadowMapSize ||
+        this.sunLight.shadow.mapSize.y !== preset.shadowMapSize
+      ) {
+        if (this.sunLight.shadow.map) {
+          this.sunLight.shadow.map.dispose();
+          this.sunLight.shadow.map = null;
+        }
+        this.sunLight.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
+      }
+      this.renderer.shadowMap.needsUpdate = true;
+    } else if (this.sunLight.shadow.map) {
+      this.sunLight.shadow.map.dispose();
+      this.sunLight.shadow.map = null;
+    }
+
+    if (!this.isSoftwareGl && preset.useEnvironment) {
+      this.ensureEnvironment();
+    } else {
+      this.scene.environment = null;
+    }
+
+    if (this.weatherPoints) {
+      this.weatherPoints.visible = preset.weatherCount > 0;
+    }
+
+    // Clamp excess active burst particles right away when switching down to Hemat
+    while (this.particles.length > preset.maxParticles) {
+      const pt = this.particles.pop();
+      if (pt) this.scene.remove(pt.mesh);
+    }
+
+    // Update texture anisotropy smoothly
+    const devAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.maxAnisotropy = Math.max(1, Math.min(preset.anisotropyCap, devAniso));
+    Object.values(this.pbrLib).forEach((s) => {
+      s.map.anisotropy = this.maxAnisotropy;
+      s.normalMap.anisotropy = this.maxAnisotropy;
+      s.roughnessMap.anisotropy = this.maxAnisotropy;
+      s.map.needsUpdate = true;
+      s.normalMap.needsUpdate = true;
+      s.roughnessMap.needsUpdate = true;
+    });
+
+    this.refreshMaterialShaders();
   }
 
   public start(): void {
@@ -662,6 +886,27 @@ export class GameEngine3D {
     this.virtualShield = active;
   }
 
+  public setAdminInvincible(enabled: boolean): void {
+    this.adminInvincible = enabled;
+    if (enabled) {
+      this.player.hp = this.player.maxHp;
+      this.player.shieldEnergy = 100;
+    }
+    this.emitHud();
+  }
+
+  public setGameConfig(next: GameConfig): void {
+    const prevMaxHp = this.player.maxHp;
+    this.gameConfig = next;
+    const newMaxHp = Math.max(25, Math.round(100 * next.playerHpMult));
+    if (newMaxHp !== prevMaxHp && prevMaxHp > 0) {
+      const ratio = this.player.hp / prevMaxHp;
+      this.player.maxHp = newMaxHp;
+      this.player.hp = Math.max(1, Math.min(newMaxHp, Math.round(newMaxHp * ratio)));
+      this.emitHud();
+    }
+  }
+
   public virtualJump(): void {
     if (this.phase !== 'PLAYING') return;
     sfx.unlock();
@@ -694,7 +939,11 @@ export class GameEngine3D {
       return;
     }
     if (this.isNearGate() && !this.gateUnlocked) {
-      this.showToast('Selesaikan Ayat');
+      this.showToast(
+        this.ayatCollectedCount < this.pedestals.length
+          ? 'Selesaikan Ayat'
+          : 'Kalahkan Raja Cyborg!'
+      );
     }
   }
 
@@ -721,8 +970,9 @@ export class GameEngine3D {
     this.player.facing = 1;
     this.player.grounded = true;
     this.player.jumpsLeft = 2;
-    this.player.hp = 100;
-    this.player.maxHp = 100;
+    const maxHp = Math.max(25, Math.round(100 * this.gameConfig.playerHpMult));
+    this.player.hp = maxHp;
+    this.player.maxHp = maxHp;
     this.player.invulnTimer = 0;
     this.player.hitFlash = 0;
     this.player.dashTimer = 0;
@@ -797,11 +1047,14 @@ export class GameEngine3D {
       toast = `Pistol Lv.${this.player.weaponLevel}`;
     }
 
+    this.player.attackTimer = 0;
     this.playerRig.setWeapon(this.player.weapon);
-    this.player.hp = Math.min(this.player.maxHp, this.player.hp + 20);
+    const healAmt = Math.round(this.player.maxHp * (this.gameConfig.healPerAyatPercent / 100));
+    this.player.hp = Math.min(this.player.maxHp, this.player.hp + healAmt);
     sfx.weaponUpgrade();
 
-    // Rich golden scroll collection aura burst
+    // Rich golden scroll collection aura burst + Umar reaching celebration pose
+    this.collectAnimTimer = 1.1;
     this.spawnBurst(ped.x, ped.y + 2.0, 0, 0x34d399, 24, 9);
     this.spawnBurst(ped.x, ped.y + 2.1, 0, 0xfde047, 20, 11);
     this.spawnBurst(this.player.x, this.player.y + 1.5, 0, 0xfef08a, 18, 8);
@@ -810,17 +1063,11 @@ export class GameEngine3D {
     this.updateEnemyLocks();
 
     if (this.ayatCollectedCount >= this.pedestals.length) {
-      this.gateUnlocked = true;
-      this.portalMesh?.setUnlocked(true);
-      if (this.portalSprite) {
-        this.scene.remove(this.portalSprite);
-        disposeObject3D(this.portalSprite, this.protectedTextures);
-        this.portalSprite = null;
-      }
-      if (this.meta?.hasBoss) {
-        toast = 'Naga Cyborg!';
+      if (this.hasAliveBoss()) {
+        toast = 'Kalahkan Raja Cyborg!';
         sfx.dragonRoar();
       } else {
+        this.unlockPortalGate();
         toast = 'Gerbang Terbuka!';
       }
     }
@@ -828,6 +1075,21 @@ export class GameEngine3D {
     if (toast) this.showToast(toast);
     this.phase = 'PLAYING';
     this.emitHud();
+  }
+
+  private hasAliveBoss(): boolean {
+    return this.enemies.some((e) => e.kind === 'dragon' && e.alive);
+  }
+
+  private unlockPortalGate(): void {
+    if (this.gateUnlocked) return;
+    this.gateUnlocked = true;
+    this.portalMesh?.setUnlocked(true);
+    if (this.portalSprite) {
+      this.scene.remove(this.portalSprite);
+      disposeObject3D(this.portalSprite, this.protectedTextures);
+      this.portalSprite = null;
+    }
   }
 
   public dissolveWeaponForNextStage(): void {
@@ -852,22 +1114,38 @@ export class GameEngine3D {
     window.removeEventListener('keydown', this.onKeyDownBound);
     window.removeEventListener('keyup', this.onKeyUpBound);
     window.removeEventListener('blur', this.onBlurBound);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLostBound);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestoredBound);
+    document.removeEventListener('visibilitychange', this.onVisibilityBound);
 
     this.clearDynamicWorld();
+    disposeEnemySpriteTexCache(this.enemySpriteCache);
+    this.playerRig.dispose?.();
     disposeObject3D(this.playerRig.root, this.protectedTextures);
     Object.values(this.pbrLib).forEach((s) => disposePBRSet(s));
     this.protectedTextures.clear();
 
     this.particleGeo.dispose();
+    this.dustGeo.dispose();
+    if (this.dustTex) {
+      this.dustTex.dispose();
+      this.dustTex = null;
+    }
     this.particleMatCache.forEach((m) => m.dispose());
     this.particleMatCache.clear();
+    this.projectileMatCache.forEach((m) => m.dispose());
+    this.projectileMatCache.clear();
+    if (this.rockMatCached) {
+      this.rockMatCached.dispose();
+      this.rockMatCached = null;
+    }
     this.arrowGeo.dispose();
     this.boltGeo.dispose();
     this.emberGeo.dispose();
     this.rockGeo.dispose();
     this.slashGeo.dispose();
-    this.envRT.dispose();
-    this.pmrem.dispose();
+    this.weaponSpriteGeo.dispose();
+    this.disposeEnvironment();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
@@ -875,6 +1153,7 @@ export class GameEngine3D {
   }
 
   private clearDynamicWorld(): void {
+    this.enemies.forEach((en) => en.rig.dispose?.());
     disposeObject3D(this.worldGroup, this.protectedTextures);
     this.worldGroup.clear();
     if (this.portalSprite) {
@@ -884,7 +1163,9 @@ export class GameEngine3D {
     }
     for (const p of this.projectiles) {
       this.scene.remove(p.mesh);
-      (p.mesh.material as THREE.Material).dispose();
+      if (p.isSprite) {
+        (p.mesh.material as THREE.Material).dispose();
+      }
     }
     for (const s of this.slashes) {
       this.scene.remove(s.mesh);
@@ -892,6 +1173,7 @@ export class GameEngine3D {
     }
     for (const pt of this.particles) {
       this.scene.remove(pt.mesh);
+      if (pt.fadeMat) pt.fadeMat.dispose();
     }
     for (const b of this.boulders) {
       this.scene.remove(b.mesh);
@@ -1033,11 +1315,12 @@ export class GameEngine3D {
     this.biomeCfg = cfg;
     this.cityAtmosphere = cfg.labelId;
 
-    // Progressive combat scaling every stage
-    this.enemyPowerMult = +(1 + (st - 1) * 0.14).toFixed(2);
-    this.enemyDmgMult = 1 + Math.min(1.5, (st - 1) * 0.042);
-    this.enemySpeedMult = 1 + Math.min(0.65, (st - 1) * 0.02);
-    this.enemyCdMult = Math.max(0.55, 1 - (st - 1) * 0.015);
+    // Smooth gradual difficulty curve: Stage 1 easy/welcoming -> Stage 37 hard/intense
+    const tDiff = Math.max(0, Math.min(1, (st - 1) / 36));
+    this.enemyPowerMult = +(0.62 + tDiff * 2.18).toFixed(2);
+    this.enemyDmgMult = 0.55 + tDiff * 1.45;
+    this.enemySpeedMult = 0.72 + tDiff * 0.88;
+    this.enemyCdMult = 1.55 - tDiff * 0.98;
 
     this.scene.background = new THREE.Color(cfg.fogHex);
     this.scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
@@ -1048,9 +1331,9 @@ export class GameEngine3D {
     this.fillLight.color.setHex(cfg.fillColor);
     this.fillLight.intensity = cfg.fillIntensity;
 
-    // Significantly longer epic adventure segments between Ayat checkpoints!
+    // Significantly longer epic adventure segments between Ayat checkpoints + boss arena every stage!
     const segLen = 50 + Math.min(14, Math.floor((st - 1) / 3) * 2);
-    const bossExtra = meta.hasBoss ? 26 : 0;
+    const bossExtra = 28 + Math.min(10, Math.floor((st - 1) / 5) * 2);
     const count = Math.max(1, checkpoints.length);
     this.worldLength = 14 + count * segLen + bossExtra + 16;
     this.gateX = this.worldLength - 9;
@@ -1066,13 +1349,27 @@ export class GameEngine3D {
         : cfg.id === 'forest'
         ? 'grass'
         : 'wood';
+    // Refresh procedural PBR texture resolution if user changed Hemat <-> Seimbang/Tinggi
+    if (this.currentTexSize !== this.graphicsPreset.textureSize) {
+      const oldLib = this.pbrLib;
+      this.currentTexSize = this.graphicsPreset.textureSize;
+      this.pbrLib = this.createPbrLibrary(this.currentTexSize, this.maxAnisotropy);
+      this.registerProtectedPbrTextures();
+      if (this.rockMatCached) {
+        this.rockMatCached.dispose();
+        this.rockMatCached = null;
+      }
+      Object.values(oldLib).forEach((s) => disposePBRSet(s));
+    }
+
+    const useNormals = this.graphicsPreset.useNormalMaps;
     const groundPbr = this.pbrLib[pbrKey];
     const groundMat =
-      cfg.id === 'ice'
+      cfg.id === 'ice' && this.graphicsPreset.usePhysicalMat
         ? new THREE.MeshPhysicalMaterial({
             map: groundPbr.map,
-            normalMap: groundPbr.normalMap,
-            roughnessMap: groundPbr.roughnessMap,
+            normalMap: useNormals ? groundPbr.normalMap : undefined,
+            roughnessMap: useNormals ? groundPbr.roughnessMap : undefined,
             color: cfg.groundTint,
             roughness: 0.14,
             metalness: 0.08,
@@ -1081,11 +1378,11 @@ export class GameEngine3D {
           })
         : new THREE.MeshStandardMaterial({
             map: groundPbr.map,
-            normalMap: groundPbr.normalMap,
-            roughnessMap: groundPbr.roughnessMap,
+            normalMap: useNormals ? groundPbr.normalMap : undefined,
+            roughnessMap: useNormals ? groundPbr.roughnessMap : undefined,
             color: cfg.groundTint,
-            roughness: 0.78,
-            metalness: 0.08,
+            roughness: cfg.id === 'ice' ? 0.2 : 0.78,
+            metalness: cfg.id === 'ice' ? 0.14 : 0.08,
           });
     groundPbr.map.repeat.set(3, 1.5);
     groundPbr.normalMap.repeat.set(3, 1.5);
@@ -1093,16 +1390,16 @@ export class GameEngine3D {
 
     const ledgeMat = new THREE.MeshStandardMaterial({
       map: this.pbrLib.stone.map,
-      normalMap: this.pbrLib.stone.normalMap,
-      roughnessMap: this.pbrLib.stone.roughnessMap,
+      normalMap: useNormals ? this.pbrLib.stone.normalMap : undefined,
+      roughnessMap: useNormals ? this.pbrLib.stone.roughnessMap : undefined,
       color: cfg.ledgeTint,
       roughness: 0.72,
       metalness: 0.12,
     });
     const bridgeMat = new THREE.MeshStandardMaterial({
       map: this.pbrLib.wood.map,
-      normalMap: this.pbrLib.wood.normalMap,
-      roughnessMap: this.pbrLib.wood.roughnessMap,
+      normalMap: useNormals ? this.pbrLib.wood.normalMap : undefined,
+      roughnessMap: useNormals ? this.pbrLib.wood.roughnessMap : undefined,
       color: cfg.bridgeTint,
       roughness: 0.78,
       metalness: 0.08,
@@ -1113,8 +1410,15 @@ export class GameEngine3D {
       roughness: 0.28,
     });
 
-    // Build 6-biome rich 3D scenery, sky, water & ambient weather
-    const built = buildBiomeScenery(this.worldGroup, cfg, st, this.worldLength, this.pbrLib);
+    // Build 6-biome rich 3D scenery, sky, water & ambient weather tuned to active graphics preset
+    const built = buildBiomeScenery(
+      this.worldGroup,
+      cfg,
+      st,
+      this.worldLength,
+      this.pbrLib,
+      this.graphicsPreset
+    );
     this.animatedWater = built.animatedWater;
     this.weatherPoints = built.weatherPoints;
 
@@ -1185,7 +1489,7 @@ export class GameEngine3D {
           this.spawnEnemy(
             scoutKind,
             gapMin - 3.6,
-            Math.max(1, idx - 1),
+            idx,
             segStart + 1.2,
             gapMin - 1.4
           );
@@ -1256,7 +1560,7 @@ export class GameEngine3D {
 
           // Ground scout on approach + tier-locked guardian on exit + air cyborg bird above chasm
           const gScout = groundRoster[(idx + st + 3) % groundRoster.length];
-          this.spawnEnemy(gScout, segStart + 12.2, Math.max(1, idx - 1), segStart + 2.0, cut1 - 1.5);
+          this.spawnEnemy(gScout, segStart + 12.2, idx, segStart + 2.0, cut1 - 1.5);
           const gKind = groundRoster[(idx * 2 + st) % groundRoster.length];
           this.spawnEnemy(gKind, cut2 + 6.5, idx, cut2 + 1.4, px - 4.2);
 
@@ -1313,7 +1617,7 @@ export class GameEngine3D {
 
           // Ground enemies: scout + tier-locked guardian (both shoot plasma from mouth!)
           const gScout = groundRoster[(idx + st) % groundRoster.length];
-          this.spawnEnemy(gScout, segStart + 6.5, Math.max(1, idx - 1), segStart + 1.5, gapStart - 1.6);
+          this.spawnEnemy(gScout, segStart + 6.5, idx, segStart + 1.5, gapStart - 1.6);
           const gMain = groundRoster[(idx + st + 1) % groundRoster.length];
           this.spawnEnemy(gMain, gapEnd + 8.5, idx, gapEnd + 1.6, px - 4.2);
 
@@ -1322,7 +1626,7 @@ export class GameEngine3D {
           this.spawnEnemy(
             st >= 2 ? 'vulture' : 'bat',
             gapStart + gapW * 0.72,
-            Math.max(1, idx - 1),
+            idx,
             midX - 2.0,
             gapEnd - 0.5
           );
@@ -1357,11 +1661,10 @@ export class GameEngine3D {
     const lastPedX = firstPx + (checkpoints.length - 1) * segLen;
     this.makeGroundBlock(lastPedX + 3.6, this.gateX + 12, 0, groundMat, trimMat);
 
-    // Stage 37 Final Boss: Raja Naga Cyborg!
-    if (meta.hasBoss) {
-      const bossX = this.gateX - 10;
-      this.spawnEnemy('dragon', bossX, checkpoints.length, this.gateX - 19, this.gateX - 3.5);
-    }
+    // Stage Boss at the end of EVERY stage guarding the Portal Gate (scales up every stage!)
+    const bossX = this.gateX - 12;
+    const bossMinX = Math.max(lastPedX + 7, this.gateX - 28);
+    this.spawnEnemy('dragon', bossX, checkpoints.length, bossMinX, this.gateX - 3.5);
 
     this.totalEnemiesInStage = this.enemies.length;
 
@@ -1465,10 +1768,38 @@ export class GameEngine3D {
         ? 38
         : 44;
 
-    const maxHp = Math.round(baseHp * (kind === 'dragon' ? 1.25 : this.enemyPowerMult));
-    const rig = createEnemyRig(kind, this.pbrLib.metal);
-    const powerScale = kind === 'dragon' ? 1.08 : 1 + Math.min(0.22, (st - 1) * 0.006);
+    let maxHp: number;
+    if (kind === 'dragon') {
+      const tDiff = Math.max(0, Math.min(1, (st - 1) / 36));
+      const cpFactor = 0.78 + Math.min(1.0, this.checkpoints.length * 0.08);
+      maxHp = Math.max(
+        20,
+        Math.round(
+          (240 + tDiff * 2100) *
+            cpFactor *
+            (this.meta?.hasBoss ? 1.28 : 1) *
+            this.gameConfig.enemyHpMult *
+            this.gameConfig.dragonShieldMult
+        )
+      );
+    } else {
+      maxHp = Math.max(10, Math.round(baseHp * this.enemyPowerMult * this.gameConfig.enemyHpMult));
+    }
+    const rig = createEnemyRig(kind, this.pbrLib.metal, this.enemySpriteCache);
+    const powerScale =
+      kind === 'dragon'
+        ? 1.04 + Math.min(0.28, (st - 1) * 0.008)
+        : 1 + Math.min(0.22, (st - 1) * 0.006);
     rig.root.scale.setScalar(powerScale);
+    rig.animate({
+      state: 'patrol',
+      animTime: 0,
+      dt: 0,
+      facing: -1,
+      enraged: false,
+      hitFlash: false,
+      shooting: false,
+    });
 
     const flying = isFlyingEnemy(kind);
     const homeY =
@@ -1531,11 +1862,13 @@ export class GameEngine3D {
       stateTimer: 1.2,
       cooldown: 0.9,
       hitFlash: 0,
+      shootAnimTimer: 0,
       animTime: Math.random() * 6,
       alive: true,
       fireCooldown: flying ? 2.0 + Math.random() * 1.1 : 1.7 + Math.random() * 1.2,
       targetX: x,
       targetY: homeY,
+      chasing: false,
       rig,
       statusSprite,
       lastBadgeKey: '',
@@ -1553,15 +1886,39 @@ export class GameEngine3D {
     }
   }
 
+  private getActiveBarrierX(): number | null {
+    return this.barrierMesh && this.barrierMesh.visible
+      ? this.barrierMesh.position.x
+      : null;
+  }
+
+  private isBlockedByBarrier(xA: number, xB: number): boolean {
+    const bx = this.getActiveBarrierX();
+    if (bx === null) return false;
+    return (xA <= bx && xB >= bx) || (xB <= bx && xA >= bx);
+  }
+
+  private isEnemyLocked(en: Enemy3D): boolean {
+    if (en.requiredTier > this.player.weaponTier) return true;
+    const bx = this.getActiveBarrierX();
+    if (bx !== null && en.x >= bx - en.halfW * 0.5) return true;
+    return false;
+  }
+
+  private getEnemyLockTier(en: Enemy3D): number {
+    return Math.max(en.requiredTier, this.ayatCollectedCount + 1);
+  }
+
   private updateEnemyLocks(): void {
     for (const en of this.enemies) {
       if (!en.alive) continue;
-      const locked = en.requiredTier > this.player.weaponTier;
+      const locked = this.isEnemyLocked(en);
+      const displayTier = this.getEnemyLockTier(en);
       en.rig.setLockedVisual(locked);
-      const key = locked ? `L-${en.requiredTier}` : `H-${en.hp}-${en.maxHp}`;
+      const key = locked ? `L-${displayTier}` : `H-${en.hp}-${en.maxHp}`;
       if (key !== en.lastBadgeKey) {
         en.lastBadgeKey = key;
-        updateEnemySprite(en.statusSprite, locked, en.requiredTier, en.hp, en.maxHp);
+        updateEnemySprite(en.statusSprite, locked, displayTier, en.hp, en.maxHp);
       }
     }
   }
@@ -1634,27 +1991,48 @@ export class GameEngine3D {
     const w = this.player.weapon;
     const lv = this.player.weaponLevel;
     const stageBonus = 1 + Math.max(0, (this.meta?.stage ?? 1) - 1) * 0.055;
+    const dmgMult = this.gameConfig.playerDamageMult;
     this.player.attackTimer = 0.22;
 
     if (w === 'pisau') {
-      this.player.attackCooldown = 0.25;
+      const wc = this.gameConfig.weapons.pisau;
+      this.player.attackCooldown = wc.cooldown;
       sfx.pisau();
-      this.performMelee(2.8, Math.round(24 * stageBonus));
+      this.performMelee(wc.rangeOrSpeed, Math.max(1, Math.round(wc.damage * stageBonus * dmgMult)));
       this.spawnSlash(0xe2e8f0, 1.05);
     } else if (w === 'pedang') {
-      this.player.attackCooldown = 0.32;
+      const wc = this.gameConfig.weapons.pedang;
+      this.player.attackCooldown = wc.cooldown;
       sfx.pedang();
-      this.performMelee(3.7, Math.round(42 * stageBonus));
+      this.performMelee(wc.rangeOrSpeed, Math.max(1, Math.round(wc.damage * stageBonus * dmgMult)));
       this.spawnSlash(0xfde047, 1.48);
     } else if (w === 'panah') {
-      this.player.attackCooldown = 0.32;
+      const wc = this.gameConfig.weapons.panah;
+      this.player.attackCooldown = wc.cooldown;
       sfx.panah();
-      this.spawnProjectile(true, this.player.facing * 27, 0.6, Math.round(36 * stageBonus), 0xfbbf24, 1, 'arrow');
+      this.spawnProjectile(
+        true,
+        this.player.facing * wc.rangeOrSpeed,
+        0.6,
+        Math.max(1, Math.round(wc.damage * stageBonus * dmgMult)),
+        0xfbbf24,
+        1,
+        'arrow'
+      );
     } else if (w === 'pistol') {
-      this.player.attackCooldown = Math.max(0.16, 0.25 - (lv - 1) * 0.02);
+      const wc = this.gameConfig.weapons.pistol;
+      this.player.attackCooldown = Math.max(0.08, wc.cooldown - (lv - 1) * 0.02);
       sfx.pistol();
-      const dmg = Math.round((42 + (lv - 1) * 12) * stageBonus);
-      this.spawnProjectile(true, this.player.facing * 33, 0, dmg, 0x34d399, 1 + Math.floor(lv / 2), 'bolt');
+      const dmg = Math.max(1, Math.round((wc.damage + (lv - 1) * 12) * stageBonus * dmgMult));
+      this.spawnProjectile(
+        true,
+        this.player.facing * wc.rangeOrSpeed,
+        0,
+        dmg,
+        0x34d399,
+        1 + Math.floor(lv / 2),
+        'bolt'
+      );
       this.shakeAmp = Math.max(this.shakeAmp, 0.09);
     }
   }
@@ -1676,7 +2054,7 @@ export class GameEngine3D {
   }
 
   private hitEnemy(en: Enemy3D, damage: number): void {
-    if (en.requiredTier > this.player.weaponTier) {
+    if (this.isEnemyLocked(en) || this.isBlockedByBarrier(en.x, this.player.x)) {
       sfx.armorDeflect();
       this.spawnBurst(en.x - this.player.facing * en.halfW * 0.6, en.y + en.height * 0.5, 0.4, 0x60a5fa, 12, 7);
       this.shakeAmp = Math.max(this.shakeAmp, 0.14);
@@ -1684,7 +2062,7 @@ export class GameEngine3D {
       en.rig.setFlash(true);
       if (this.armorWarnCooldown <= 0) {
         this.armorWarnCooldown = 1.1;
-        this.showToast(`Butuh Ayat ${en.requiredTier}`);
+        this.showToast(`Butuh Ayat ${this.getEnemyLockTier(en)}`);
       }
       return;
     }
@@ -1702,9 +2080,10 @@ export class GameEngine3D {
       en.rig.root.visible = false;
       en.statusSprite.visible = false;
       this.defeatedCount += 1;
+      const st = Math.max(1, this.meta?.stage ?? 1);
       const pts =
         en.kind === 'dragon'
-          ? 1000
+          ? 600 + st * 40
           : en.kind === 'bull'
           ? 260
           : en.kind === 'scorpion' || en.kind === 'vulture'
@@ -1723,9 +2102,16 @@ export class GameEngine3D {
       this.spawnBurst(this.player.x, this.player.y + 1.35, 0.2, 0xa7f3d0, 12, 6);
       sfx.wordMatch();
       if (en.kind === 'dragon') {
-        this.showToast('Naga Tumbang! Darah Penuh');
+        if (this.ayatCollectedCount >= this.pedestals.length) {
+          this.unlockPortalGate();
+          sfx.weaponUpgrade();
+          this.spawnBurst(this.gateX, 3.0, 0, 0xfde047, 30, 12);
+          this.showToast('MasyaAllah! Raja Tumbang! Gerbang Terbuka!');
+        } else {
+          this.showToast('Luar Biasa! Raja Tumbang!');
+        }
       } else {
-        this.showToast('Darah Penuh!');
+        this.showToast('Hebat! Darah Penuh!');
       }
     } else {
       this.updateEnemyLocks();
@@ -1734,6 +2120,15 @@ export class GameEngine3D {
 
   private damagePlayer(amount: number, knockDir: number, bypassShield = false): void {
     if (this.phase !== 'PLAYING') return;
+    if (this.adminInvincible) {
+      this.player.hp = this.player.maxHp;
+      if (this.player.shieldHitCooldown <= 0) {
+        this.player.shieldHitCooldown = 0.28;
+        this.spawnBurst(this.player.x, this.player.y + 1.25, 0.3, 0xfde047, 8, 5.5);
+        sfx.armorDeflect();
+      }
+      return;
+    }
     if (!bypassShield && this.player.shieldActive) {
       if (this.player.shieldHitCooldown <= 0) {
         this.player.shieldHitCooldown = 0.22;
@@ -1771,6 +2166,7 @@ export class GameEngine3D {
   }
 
   private spawnSlash(colorHex: number, scale: number): void {
+    if (this.playerRig.hasCombinedWeaponSheet()) return;
     const mat = new THREE.MeshBasicMaterial({
       color: colorHex,
       transparent: true,
@@ -1786,6 +2182,21 @@ export class GameEngine3D {
     this.slashes.push({ mesh, life: 0.16, maxLife: 0.16 });
   }
 
+  private getProjectileMat(colorHex: number, emissiveHex: number, emissiveIntensity: number): THREE.MeshStandardMaterial {
+    const key = `${colorHex}-${emissiveHex}-${emissiveIntensity.toFixed(1)}`;
+    let mat = this.projectileMatCache.get(key);
+    if (!mat) {
+      mat = new THREE.MeshStandardMaterial({
+        color: colorHex,
+        emissive: emissiveHex,
+        emissiveIntensity,
+        roughness: 0.2,
+      });
+      this.projectileMatCache.set(key, mat);
+    }
+    return mat;
+  }
+
   private spawnProjectile(
     fromPlayer: boolean,
     vx: number,
@@ -1795,19 +2206,50 @@ export class GameEngine3D {
     pierce: number,
     kind: 'arrow' | 'bolt' | 'ember'
   ): void {
-    const mat = new THREE.MeshStandardMaterial({
-      color: colorHex,
-      emissive: colorHex,
-      emissiveIntensity: 2.2,
-      roughness: 0.2,
-    });
+    const sx = this.player.x + this.player.facing * 0.9;
+    const sy = this.player.y + 1.32;
+    const spriteFrame =
+      fromPlayer && kind === 'arrow' ? this.playerRig.getArrowProjectile() : null;
+
+    if (spriteFrame) {
+      const spriteMat = new THREE.MeshBasicMaterial({
+        map: spriteFrame.tex,
+        transparent: true,
+        alphaTest: 0.06,
+        depthTest: false,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+      });
+      const mesh = new THREE.Mesh(this.weaponSpriteGeo, spriteMat);
+      const targetW = 1.65;
+      const targetH = targetW / spriteFrame.aspect;
+      mesh.scale.set(vx >= 0 ? targetW : -targetW, targetH, 1);
+      mesh.position.set(sx, sy, 0.09);
+      mesh.renderOrder = 45;
+      this.scene.add(mesh);
+      this.projectiles.push({
+        mesh,
+        x: sx,
+        y: sy,
+        vx,
+        vy,
+        radius: 0.24,
+        damage,
+        fromPlayer,
+        life: 2.2,
+        pierce,
+        isSprite: true,
+      });
+      return;
+    }
+
+    const mat = this.getProjectileMat(colorHex, colorHex, 2.2);
     const geo = kind === 'arrow' ? this.arrowGeo : kind === 'ember' ? this.emberGeo : this.boltGeo;
     const mesh = new THREE.Mesh(geo, mat);
     if (kind === 'arrow') {
       mesh.rotation.z = vx >= 0 ? -Math.PI / 2 : Math.PI / 2;
     }
-    const sx = this.player.x + this.player.facing * 0.9;
-    const sy = this.player.y + 1.32;
     mesh.position.set(sx, sy, 0);
     this.scene.add(mesh);
     this.projectiles.push({
@@ -1825,37 +2267,67 @@ export class GameEngine3D {
   }
 
   private spawnEnemyEmber(en: Enemy3D): void {
+    const st = Math.max(1, this.meta?.stage ?? 1);
+    const tDiff = Math.max(0, Math.min(1, (st - 1) / 36));
+    const enraged = en.hp < en.maxHp * 0.5;
+    const shotCount = enraged
+      ? st >= 28
+        ? 5
+        : st >= 16
+        ? 4
+        : st >= 8
+        ? 3
+        : st >= 3
+        ? 2
+        : 1
+      : st >= 24
+      ? 3
+      : st >= 10
+      ? 2
+      : 1;
     const dx = this.player.x - en.x;
     const dy = this.player.y + 1.2 - (en.y + 2.2);
-    const len = Math.hypot(dx, dy) || 1;
-    const spd = 12;
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xff6b22,
-      emissive: 0xff4500,
-      emissiveIntensity: 2.6,
-    });
-    const mesh = new THREE.Mesh(this.emberGeo, mat);
+    const baseAngle = Math.atan2(dy, dx);
+    const spd = 9.0 + tDiff * 10.5 + (enraged ? 1.5 : 0);
+    const dmg = Math.max(
+      1,
+      Math.round((8 + tDiff * 24) * (enraged ? 1.15 : 1) * this.gameConfig.enemyDamageMult)
+    );
     const sx = en.x + en.facing * 2.1;
     const sy = en.y + 2.3;
-    mesh.position.set(sx, sy, 0);
-    this.scene.add(mesh);
-    this.projectiles.push({
-      mesh,
-      x: sx,
-      y: sy,
-      vx: (dx / len) * spd,
-      vy: (dy / len) * spd,
-      radius: 0.4,
-      damage: 18,
-      fromPlayer: false,
-      life: 3.2,
-      pierce: 1,
-    });
+    const spreadStep = 0.17;
+
+    for (let i = 0; i < shotCount; i++) {
+      const offset = (i - (shotCount - 1) * 0.5) * spreadStep;
+      const angle = baseAngle + offset;
+      const mat = this.getProjectileMat(
+        enraged ? 0xff2a55 : 0xff6b22,
+        enraged ? 0xdc2626 : 0xff4500,
+        enraged ? 3.0 : 2.6
+      );
+      const mesh = new THREE.Mesh(this.emberGeo, mat);
+      mesh.position.set(sx, sy, 0);
+      this.scene.add(mesh);
+      this.projectiles.push({
+        mesh,
+        x: sx,
+        y: sy,
+        vx: Math.cos(angle) * spd,
+        vy: Math.sin(angle) * spd,
+        radius: enraged ? 0.44 : 0.4,
+        damage: dmg,
+        fromPlayer: false,
+        life: 3.4,
+        pierce: 1,
+      });
+    }
+    en.shootAnimTimer = 0.45;
     sfx.dragonRoar();
   }
 
   /** Ground cyborg fires a distinct glowing plasma/venom shot directly from its mouth */
   private spawnGroundMouthShot(en: Enemy3D): void {
+    en.shootAnimTimer = 0.24;
     const colorHex =
       en.kind === 'scorpion'
         ? 0x22c55e
@@ -1874,12 +2346,7 @@ export class GameEngine3D {
     const sx = en.x + en.facing * (en.halfW + 0.25);
     const sy = en.y + (en.kind === 'snake' ? 0.62 : en.kind === 'scorpion' ? 0.8 : en.height * 0.58);
 
-    const mat = new THREE.MeshStandardMaterial({
-      color: colorHex,
-      emissive: colorHex,
-      emissiveIntensity: 2.5,
-      roughness: 0.2,
-    });
+    const mat = this.getProjectileMat(colorHex, colorHex, 2.5);
     const mesh = new THREE.Mesh(isHeavy ? this.emberGeo : this.boltGeo, mat);
     if (!isHeavy) mesh.scale.set(1.25, 0.9, 0.9);
     mesh.position.set(sx, sy, 0);
@@ -1892,7 +2359,10 @@ export class GameEngine3D {
       vx: en.facing * spd,
       vy: isVenom ? 2.6 : Math.max(-2.2, Math.min(2.2, (this.player.y + 1.0 - sy) * 0.35)),
       radius: isHeavy ? 0.34 : 0.24,
-      damage: Math.round((isHeavy ? 14 : 10) * this.enemyDmgMult),
+      damage: Math.max(
+        1,
+        Math.round((isHeavy ? 14 : 10) * this.enemyDmgMult * this.gameConfig.enemyDamageMult)
+      ),
       fromPlayer: false,
       life: 2.5,
       pierce: 1,
@@ -1910,16 +2380,18 @@ export class GameEngine3D {
     const dx = this.player.x - sx;
     const vx = Math.max(-5.2, Math.min(5.2, dx * 0.85));
 
-    const mat = new THREE.MeshStandardMaterial({
-      map: this.pbrLib.stone.map,
-      normalMap: this.pbrLib.stone.normalMap,
-      roughnessMap: this.pbrLib.stone.roughnessMap,
-      color: 0xa8a29e,
-      roughness: 0.88,
-      metalness: 0.08,
-    });
-    const mesh = new THREE.Mesh(this.rockGeo, mat);
-    mesh.castShadow = true;
+    if (!this.rockMatCached) {
+      this.rockMatCached = new THREE.MeshStandardMaterial({
+        map: this.pbrLib.stone.map,
+        normalMap: this.graphicsPreset.useNormalMaps ? this.pbrLib.stone.normalMap : undefined,
+        roughnessMap: this.graphicsPreset.useNormalMaps ? this.pbrLib.stone.roughnessMap : undefined,
+        color: 0xa8a29e,
+        roughness: 0.88,
+        metalness: 0.08,
+      });
+    }
+    const mesh = new THREE.Mesh(this.rockGeo, this.rockMatCached);
+    mesh.castShadow = this.graphicsPreset.shadows !== 'off';
     mesh.position.set(sx, sy, 0);
     this.scene.add(mesh);
 
@@ -1930,7 +2402,10 @@ export class GameEngine3D {
       vx,
       vy: -1.4,
       radius: 0.4,
-      damage: Math.round((en.kind === 'vulture' ? 14 : 11) * this.enemyDmgMult),
+      damage: Math.max(
+        1,
+        Math.round((en.kind === 'vulture' ? 14 : 11) * this.enemyDmgMult * this.gameConfig.enemyDamageMult)
+      ),
       fromPlayer: false,
       life: 3.4,
       pierce: 1,
@@ -1951,13 +2426,16 @@ export class GameEngine3D {
     count: number,
     speed: number
   ): void {
-    if (this.particles.length > 80) return;
+    const maxP = this.graphicsPreset.maxParticles;
+    if (this.particles.length >= maxP) return;
+    const scaledCount = Math.max(1, Math.round(count * this.graphicsPreset.particleBurstScale));
+    const spawnCount = Math.min(scaledCount, maxP - this.particles.length);
     let mat = this.particleMatCache.get(colorHex);
     if (!mat) {
       mat = new THREE.MeshBasicMaterial({ color: colorHex });
       this.particleMatCache.set(colorHex, mat);
     }
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < spawnCount; i++) {
       const m = new THREE.Mesh(this.particleGeo, mat);
       const scale0 = 0.55 + Math.random() * 0.9;
       m.scale.setScalar(scale0);
@@ -1974,6 +2452,70 @@ export class GameEngine3D {
         maxLife: 0.7,
         gravity: 15,
         scale0,
+      });
+    }
+  }
+
+  private getSoftDustTexture(): THREE.CanvasTexture {
+    if (this.dustTex) return this.dustTex;
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    const grad = ctx.createRadialGradient(32, 32, 3, 32, 32, 30);
+    grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.85)');
+    grad.addColorStop(0.5, 'rgba(255, 255, 255, 0.38)');
+    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 64);
+    this.dustTex = new THREE.CanvasTexture(c);
+    this.dustTex.colorSpace = THREE.SRGBColorSpace;
+    return this.dustTex;
+  }
+
+  /** Spawns soft fading desert sand dust puffs beneath Umar's boots. */
+  private spawnDustPuffs(
+    x: number,
+    y: number,
+    colorHex: number,
+    count: number,
+    vxMin: number,
+    vxMax: number,
+    vyMin: number,
+    vyMax: number,
+    baseScale = 0.85
+  ): void {
+    const maxP = this.graphicsPreset.maxParticles;
+    if (this.particles.length >= maxP) return;
+    const scaledCount = Math.max(1, Math.round(count * this.graphicsPreset.particleBurstScale));
+    const spawnCount = Math.min(scaledCount, maxP - this.particles.length);
+    const dustMap = this.getSoftDustTexture();
+
+    for (let i = 0; i < spawnCount; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        map: dustMap,
+        color: colorHex,
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+      });
+      const m = new THREE.Mesh(this.dustGeo, mat);
+      const scale0 = baseScale * (0.78 + Math.random() * 0.45);
+      m.scale.setScalar(scale0);
+      m.position.set(x + (Math.random() - 0.5) * 0.22, y + Math.random() * 0.08, 0.06 + Math.random() * 0.06);
+      this.scene.add(m);
+      const maxLife = 0.32 + Math.random() * 0.16;
+      this.particles.push({
+        mesh: m,
+        vx: vxMin + Math.random() * (vxMax - vxMin),
+        vy: vyMin + Math.random() * (vyMax - vyMin),
+        vz: (Math.random() - 0.5) * 0.5,
+        life: maxLife,
+        maxLife,
+        gravity: 1.6,
+        scale0,
+        isDust: true,
+        fadeMat: mat,
       });
     }
   }
@@ -1997,10 +2539,43 @@ export class GameEngine3D {
   }
 
   private loop(ts: number): void {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) return;
+    if (this.isTabHidden) {
+      this.lastTs = ts;
+      this.scheduleNextFrame();
+      return;
+    }
     const rawDt = (ts - this.lastTs) / 1000;
     this.lastTs = ts;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+    // Automatic FPS safety guard for non-manual users so weak devices never stay stuck lagging
+    if (
+      !this.isSoftwareGl &&
+      !this.isManualQuality &&
+      this.phase === 'PLAYING' &&
+      this.graphicsQuality !== 'low'
+    ) {
+      if (this.fpsWatchCooldown > 0) {
+        this.fpsWatchCooldown -= dt;
+      } else {
+        this.fpsSampleSum += rawDt;
+        this.fpsSampleCount += 1;
+        if (this.fpsSampleSum >= 3.0 && this.fpsSampleCount >= 18) {
+          const avgFps = this.fpsSampleCount / this.fpsSampleSum;
+          this.fpsSampleSum = 0;
+          this.fpsSampleCount = 0;
+          if (avgFps < 23) {
+            const nextTier: GraphicsQuality = this.graphicsQuality === 'high' ? 'medium' : 'low';
+            this.setGraphicsQuality(nextTier, false);
+            this.callbacks.onGraphicsAutoAdjust?.(nextTier);
+            this.showToast(`Grafik: ${GRAPHICS_PRESETS[nextTier].label}`);
+          } else {
+            this.fpsWatchCooldown = 4.0;
+          }
+        }
+      }
+    }
 
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= dt;
@@ -2013,7 +2588,11 @@ export class GameEngine3D {
       this.updateIdleVisuals(dt);
     }
 
-    this.renderer.render(this.scene, this.camera);
+    try {
+      this.renderer.render(this.scene, this.camera);
+    } catch {
+      // Guard transient driver render errors without crashing game loop
+    }
 
     this.hudTimer += dt;
     if (this.hudTimer >= 0.09) {
@@ -2027,12 +2606,12 @@ export class GameEngine3D {
   private updateEnvironmentAnimations(dt: number): void {
     // Animate reflective river/lake water ripple scroll
     if (this.animatedWater) {
-      const mat = this.animatedWater.material as THREE.MeshPhysicalMaterial;
+      const mat = this.animatedWater.material as THREE.MeshStandardMaterial;
       if (mat.map) {
         mat.map.offset.x += dt * 0.06;
         mat.map.offset.y += dt * 0.025;
       }
-      if (mat.normalMap) {
+      if (this.graphicsPreset.useWaterNormalScroll && mat.normalMap) {
         mat.normalMap.offset.x -= dt * 0.045;
       }
     }
@@ -2041,8 +2620,8 @@ export class GameEngine3D {
       pit.lavaMap.offset.x += dt * 0.08;
       pit.lavaMap.offset.y += dt * 0.03;
     }
-    // Drift biome weather particles (snow, leaves, sand, embers, mist)
-    if (this.weatherPoints && this.biomeCfg) {
+    // Drift biome weather particles (skipped in Hemat mode)
+    if (this.weatherPoints && this.weatherPoints.visible && this.biomeCfg) {
       const pos = this.weatherPoints.geometry.attributes.position as THREE.BufferAttribute;
       const dy = this.biomeCfg.particleDriftY * dt;
       const dx = this.biomeCfg.particleDriftX * dt;
@@ -2075,6 +2654,27 @@ export class GameEngine3D {
     if (this.portalMesh && this.gateUnlocked) {
       this.portalMesh.ring.rotation.x += dt * 2.2;
     }
+
+    // Keep Umar breathing & scarf fluttering gracefully in idle/title/recitation backdrops (3/4 camera-facing)
+    this.playerRig.root.position.set(this.player.x, this.player.y, 0);
+    this.playerRig.animate({
+      time: this.worldTime,
+      dt,
+      animPhase: this.player.animPhase,
+      facing: this.player.facing,
+      speedMag: 0,
+      vy: 0,
+      grounded: true,
+      jumpsLeft: 2,
+      dashTimer: 0,
+      attackTimer: 0,
+      shieldActive: false,
+      nearScroll: this.findNearPedestalIndex() !== null && this.phase === 'RECITE_AYAT',
+      collectTimer: 0,
+      squashY: 1,
+      hasWeapon: this.player.weapon !== 'none',
+      weaponKind: this.player.weapon,
+    });
   }
 
   private updateSimulation(dt: number): void {
@@ -2185,6 +2785,8 @@ export class GameEngine3D {
     this.player.y += this.player.vy * dt;
 
     // Moving platform top collisions (checked first so player rides seamlessly!)
+    const wasGrounded = this.player.grounded;
+    const preLandVy = this.player.vy;
     let landed = false;
     let nextRiding: MovingPlatform3D | null = null;
     if (this.player.vy <= 0.25) {
@@ -2220,9 +2822,6 @@ export class GameEngine3D {
       for (const span of this.groundSpans) {
         if (this.player.x >= span.minX - 0.25 && this.player.x <= span.maxX + 0.25) {
           if (prevY >= span.topY - 0.24 && this.player.y <= span.topY) {
-            if (!this.player.grounded && this.player.vy < -10) {
-              this.player.squashY = 0.78;
-            }
             this.player.y = span.topY;
             this.player.vy = 0;
             landed = true;
@@ -2236,6 +2835,19 @@ export class GameEngine3D {
         }
       }
     }
+
+    // Universal landing squash & left-right soft sand dust spray across all platforms
+    if (!wasGrounded && landed && preLandVy < -2.0) {
+      this.player.squashY = THREE.MathUtils.clamp(
+        0.89 - Math.min(0.17, Math.abs(preLandVy) * 0.009),
+        0.72,
+        0.89
+      );
+      const dustCol = this.biomeCfg?.dustFootColor ?? 0xf3dfb2;
+      this.spawnDustPuffs(this.player.x - 0.18, this.player.y + 0.08, dustCol, 3, -4.0, -1.6, 0.5, 1.7, 1.05);
+      this.spawnDustPuffs(this.player.x + 0.18, this.player.y + 0.08, dustCol, 3, 1.6, 4.0, 0.5, 1.7, 1.05);
+    }
+
     this.player.grounded = landed;
     this.ridingPlatform = nextRiding;
 
@@ -2257,7 +2869,12 @@ export class GameEngine3D {
       this.player.vx = 0;
       this.player.vy = 0;
       this.ridingPlatform = null;
-      this.damagePlayer(inLava ? 20 : 14, -1, true);
+      const tDiffFall = Math.max(0, Math.min(1, ((this.meta?.stage ?? 1) - 1) / 36));
+      this.damagePlayer(
+        Math.round((inLava ? 10 : 7) + tDiffFall * (inLava ? 16 : 12)),
+        -1,
+        true
+      );
     }
 
     // Clamp world bounds + strict Golden Barrier for unmemorized Ayat
@@ -2271,24 +2888,13 @@ export class GameEngine3D {
       }
     }
 
-    // Biome-colored footstep dust puffs when sprinting
+    // Stride-synced soft sand puffs & step SFX when running
     const speedMag = Math.abs(this.player.vx);
+    if (this.footDustTimer > 0) this.footDustTimer -= dt;
     if (this.player.grounded && speedMag > 3.5) {
-      this.footDustTimer -= dt;
-      if (this.footDustTimer <= 0) {
-        this.footDustTimer = 0.14;
-        this.spawnBurst(
-          this.player.x - this.player.facing * 0.25,
-          this.player.y + 0.08,
-          0,
-          this.biomeCfg?.dustFootColor ?? 0xfde68a,
-          2,
-          2.2
-        );
-      }
       this.stepSfxTimer -= dt;
       if (this.stepSfxTimer <= 0) {
-        this.stepSfxTimer = 0.29;
+        this.stepSfxTimer = 0.25;
         sfx.step();
       }
     } else {
@@ -2333,7 +2939,8 @@ export class GameEngine3D {
         Math.abs(this.player.x - trap.x) < trap.w * 0.45 &&
         this.player.y < trap.y + 0.78
       ) {
-        this.damagePlayer(14, this.player.x < trap.x ? -1 : 1);
+        const tDiffSpike = Math.max(0, Math.min(1, ((this.meta?.stage ?? 1) - 1) / 36));
+        this.damagePlayer(Math.round(7 + tDiffSpike * 13), this.player.x < trap.x ? -1 : 1);
       }
     }
 
@@ -2353,7 +2960,8 @@ export class GameEngine3D {
         Math.hypot(this.player.x - saw.x, this.player.y + 1.0 - saw.y) <
         saw.radius + PLAYER_HALF_W * 0.7
       ) {
-        this.damagePlayer(16, this.player.x < saw.x ? -1 : 1);
+        const tDiffSaw = Math.max(0, Math.min(1, ((this.meta?.stage ?? 1) - 1) / 36));
+        this.damagePlayer(Math.round(8 + tDiffSaw * 14), this.player.x < saw.x ? -1 : 1);
       }
     }
 
@@ -2388,7 +2996,8 @@ export class GameEngine3D {
         Math.hypot(this.player.x - b.x, this.player.y + 0.9 - b.y) <
         b.radius + PLAYER_HALF_W * 0.75
       ) {
-        this.damagePlayer(15, -1);
+        const tDiffBoulder = Math.max(0, Math.min(1, ((this.meta?.stage ?? 1) - 1) / 36));
+        this.damagePlayer(Math.round(7 + tDiffBoulder * 14), -1);
       }
       if (b.x < b.minX - 1.5) {
         this.spawnBurst(b.x, 0.5, 0, 0x9c8f7d, 10, 5);
@@ -2399,33 +3008,78 @@ export class GameEngine3D {
       }
     }
 
-    // 3) Animate 3D Umar rig (run, jump tuck, double-arm swing, dash lean, flowing scarf)
-    this.player.squashY = THREE.MathUtils.damp(this.player.squashY, 1, 12, dt);
-    this.player.animPhase += dt * (speedMag > 0.6 ? 13 : 2.6);
+    // 3) Animate Umar rig (bouncy run, idle breathe, jump stretch, dash trail & footstep sand puffs)
+    if (this.collectAnimTimer > 0) this.collectAnimTimer = Math.max(0, this.collectAnimTimer - dt);
+    this.player.squashY = THREE.MathUtils.damp(this.player.squashY, 1, 13, dt);
+    const prevStepCycle = Math.floor(this.player.animPhase / Math.PI);
+    this.player.animPhase += dt * (speedMag > 0.6 ? 14.5 : 2.6);
+    const nextStepCycle = Math.floor(this.player.animPhase / Math.PI);
+    if (
+      this.player.grounded &&
+      speedMag > 2.4 &&
+      nextStepCycle !== prevStepCycle &&
+      this.footDustTimer <= 0
+    ) {
+      this.footDustTimer = 0.11;
+      const dustCol = this.biomeCfg?.dustFootColor ?? 0xf3dfb2;
+      const backDir = -this.player.facing;
+      this.spawnDustPuffs(
+        this.player.x + backDir * 0.3,
+        this.player.y + 0.1,
+        dustCol,
+        2,
+        backDir * 1.4,
+        backDir * 3.0,
+        0.5,
+        1.3,
+        0.82
+      );
+    }
+
+    // Compute exact surface elevation beneath Umar so his floor shadow stays grounded & scales with jump height
+    let surfaceY = -999;
+    const px = this.player.x;
+    const py = this.player.y;
+    for (const span of this.groundSpans) {
+      if (px >= span.minX - 0.25 && px <= span.maxX + 0.25 && span.topY <= py + 0.25) {
+        if (span.topY > surfaceY) surfaceY = span.topY;
+      }
+    }
+    for (const l of this.ledges) {
+      if (px >= l.x - l.w * 0.5 - 0.3 && px <= l.x + l.w * 0.5 + 0.3 && l.y <= py + 0.25) {
+        if (l.y > surfaceY) surfaceY = l.y;
+      }
+    }
+    for (const plat of this.movingPlatforms) {
+      if (
+        px >= plat.x - plat.w * 0.5 - 0.3 &&
+        px <= plat.x + plat.w * 0.5 + 0.3 &&
+        plat.y <= py + 0.25
+      ) {
+        if (plat.y > surfaceY) surfaceY = plat.y;
+      }
+    }
+    const heightAboveGround = surfaceY > -900 ? Math.max(0, py - surfaceY) : 99;
+
     this.playerRig.root.position.set(this.player.x, this.player.y, 0);
-    this.playerRig.root.rotation.y = this.player.facing === 1 ? 0 : Math.PI;
-    this.playerRig.body.scale.set(1 / Math.sqrt(this.player.squashY), this.player.squashY, 1);
-    this.playerRig.body.rotation.z =
-      this.player.dashTimer > 0 ? -0.32 : speedMag > 2 ? -0.09 : 0;
-
-    const runSwing =
-      this.player.grounded && speedMag > 0.6
-        ? Math.sin(this.player.animPhase) * 0.66
-        : !this.player.grounded
-        ? 0.42
-        : 0;
-    this.playerRig.legL.rotation.z = runSwing;
-    this.playerRig.legR.rotation.z = -runSwing;
-    this.playerRig.armL.rotation.z = -runSwing * 0.75;
-    this.playerRig.armR.rotation.z =
-      this.player.attackTimer > 0
-        ? -1.35
-        : -0.14 + Math.sin(this.player.animPhase * 0.85) * 0.1;
-
-    this.playerRig.scarfSegments.forEach((seg, i) => {
-      seg.position.y =
-        1.66 - i * 0.04 + Math.sin(this.worldTime * 8.5 - i * 0.85) * (0.045 + speedMag * 0.01);
-      seg.rotation.z = Math.sin(this.worldTime * 8.5 - i * 0.8) * 0.18;
+    this.playerRig.animate({
+      time: this.worldTime,
+      dt,
+      animPhase: this.player.animPhase,
+      facing: this.player.facing,
+      speedMag,
+      vy: this.player.vy,
+      grounded: this.player.grounded,
+      jumpsLeft: this.player.jumpsLeft,
+      dashTimer: this.player.dashTimer,
+      attackTimer: this.player.attackTimer,
+      shieldActive: this.player.shieldActive,
+      nearScroll: this.findNearPedestalIndex() !== null,
+      collectTimer: this.collectAnimTimer,
+      squashY: this.player.squashY,
+      heightAboveGround,
+      hasWeapon: this.player.weapon !== 'none',
+      weaponKind: this.player.weapon,
     });
 
     this.playerRig.root.visible =
@@ -2453,26 +3107,191 @@ export class GameEngine3D {
         en.hitFlash -= dt;
         if (en.hitFlash <= 0) en.rig.setFlash(false);
       }
+      if (en.shootAnimTimer > 0) {
+        en.shootAnimTimer = Math.max(0, en.shootAnimTimer - dt);
+      }
 
       const dx = this.player.x - en.x;
       const dist = Math.abs(dx);
+      const blockedByBarrier = this.isBlockedByBarrier(en.x, this.player.x);
+      const canEngagePlayer = !blockedByBarrier && !this.isEnemyLocked(en);
 
       if (en.kind === 'dragon') {
-        en.y = en.homeY + Math.sin(en.animTime * 2.6) * 0.45;
+        const st = Math.max(1, this.meta?.stage ?? 1);
+        const tDiff = Math.max(0, Math.min(1, (st - 1) / 36));
+        const enraged = en.hp < en.maxHp * 0.5;
         en.facing = dx >= 0 ? 1 : -1;
         if (en.rig.wings) {
-          const flap = Math.sin(en.animTime * 6.5) * 0.42;
+          const flap = Math.sin(en.animTime * (enraged ? 9.5 : 6.8)) * 0.45;
           en.rig.wings[0].rotation.x = flap;
           en.rig.wings[1].rotation.x = -flap;
         }
+        if (en.cooldown > 0) en.cooldown -= dt;
         en.fireCooldown -= dt;
-        if (dist < 24 && en.fireCooldown <= 0) {
-          en.fireCooldown = en.hp < en.maxHp * 0.5 ? 1.8 : 2.6;
-          this.spawnEnemyEmber(en);
+        en.dodgeCooldown = Math.max(0, (en.dodgeCooldown ?? 0) - dt);
+        en.strafeTimer = (en.strafeTimer ?? 0) - dt;
+        if (en.strafeTimer <= 0) {
+          en.strafeDir = (en.strafeDir ?? 1) === 1 ? -1 : 1;
+          en.strafeTimer = enraged
+            ? 0.65 + Math.random() * 0.55
+            : 0.95 + Math.random() * 0.7;
         }
-        en.rig.setTelegraph(en.fireCooldown < 0.55);
+
+        if (!canEngagePlayer) {
+          en.y = en.homeY + Math.sin(en.animTime * 2.4) * 0.42;
+          en.rig.setTelegraph(false);
+        } else if (en.state === 'patrol') {
+          // Detect incoming player projectiles or close-range attacks for reactive forward/backward dodge
+          const incomingShot = this.projectiles.find(
+            (p) =>
+              p.fromPlayer &&
+              Math.abs(p.x - en.x) < 7.8 &&
+              Math.sign(en.x - p.x) === Math.sign(p.vx || dx) &&
+              Math.abs(p.y - (en.y + en.height * 0.5)) < 3.4
+          );
+          const closePlayerAttack = this.player.attackTimer > 0 && dist < 8.5;
+          const bossSpd = (4.6 + tDiff * 5.2) * (enraged ? 1.28 : 1);
+
+          if ((incomingShot || closePlayerAttack) && (en.dodgeCooldown ?? 0) <= 0) {
+            // Choose backward retreat if player is close or arena room favors pulling back; otherwise lunge forward
+            const awayDir: 1 | -1 = dx >= 0 ? -1 : 1;
+            const roomBack =
+              awayDir === 1 ? en.patrolMaxX - en.x : en.x - en.patrolMinX;
+            const roomFwd =
+              awayDir === -1 ? en.patrolMaxX - en.x : en.x - en.patrolMinX;
+            const preferRetreat = dist < 7.5 || (Math.random() < 0.62 && roomBack > 3.2);
+            const dodgeDir: 1 | -1 =
+              preferRetreat && roomBack > 2.2
+                ? awayDir
+                : roomFwd > 2.2
+                ? (awayDir === 1 ? -1 : 1)
+                : awayDir;
+            const dodgeDist = enraged ? 4.8 : 3.9;
+            en.dodgeTargetX = Math.max(
+              en.patrolMinX,
+              Math.min(en.patrolMaxX, en.x + dodgeDir * dodgeDist)
+            );
+            const dodgeUp = incomingShot
+              ? incomingShot.y <= en.y + en.height * 0.5
+                ? 1.55
+                : -1.1
+              : 1.0;
+            en.dodgeTargetY = Math.max(1.2, Math.min(en.homeY + 2.6, en.y + dodgeUp));
+            en.dodgeTimer = 0.28;
+            en.dodgeCooldown = enraged
+              ? Math.max(1.25, 1.8 - tDiff * 0.45)
+              : Math.max(1.6, 2.35 - tDiff * 0.55);
+            this.spawnBurst(
+              en.x,
+              en.y + en.height * 0.45,
+              0.15,
+              enraged ? 0xf43f5e : 0xf97316,
+              8,
+              5.5
+            );
+          }
+
+          if ((en.dodgeTimer ?? 0) > 0) {
+            en.dodgeTimer = Math.max(0, (en.dodgeTimer ?? 0) - dt);
+            en.x = THREE.MathUtils.damp(en.x, en.dodgeTargetX ?? en.x, 11.5, dt);
+            en.y = THREE.MathUtils.damp(en.y, en.dodgeTargetY ?? en.y, 11.5, dt);
+            en.x = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, en.x));
+          } else {
+            // Active forward & backward weaving pressure inside boss arena
+            const weaveDist =
+              (en.strafeDir ?? 1) === 1
+                ? enraged
+                  ? 4.6
+                  : 5.4
+                : enraged
+                ? 9.6
+                : 10.6;
+            const preferredX = Math.max(
+              en.patrolMinX,
+              Math.min(en.patrolMaxX, this.player.x + (this.player.x < en.x ? weaveDist : -weaveDist))
+            );
+            if (Math.abs(preferredX - en.x) > 0.45) {
+              en.x += Math.sign(preferredX - en.x) * bossSpd * dt;
+              en.x = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, en.x));
+            }
+            const bobAmp = enraged ? 1.05 : 0.72;
+            const targetHoverY =
+              en.homeY +
+              Math.sin(en.animTime * (enraged ? 4.4 : 3.2)) * bobAmp +
+              ((en.strafeDir ?? 1) === 1 ? -0.35 : 0.55);
+            en.y = THREE.MathUtils.damp(en.y, Math.max(1.2, targetHoverY), 5.6, dt);
+          }
+
+          if (dist < 28 && en.fireCooldown <= 0) {
+            const baseFireCd = 2.25 - tDiff * 1.35;
+            en.fireCooldown = enraged
+              ? Math.max(0.68, baseFireCd * 0.72)
+              : Math.max(0.88, baseFireCd);
+            this.spawnEnemyEmber(en);
+          }
+          if (dist < 22 && en.cooldown <= 0) {
+            en.state = 'telegraph';
+            en.stateTimer = Math.max(0.32, 0.55 - tDiff * 0.22);
+            en.targetX = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, this.player.x));
+            en.targetY = Math.max(0.9, this.player.y + 0.55);
+            sfx.dragonRoar();
+            en.rig.setTelegraph(true);
+          } else {
+            en.rig.setTelegraph(en.fireCooldown < 0.5);
+          }
+        } else if (en.state === 'telegraph') {
+          // Coil backward and rise briefly before lunging forward
+          const awayDir: 1 | -1 = dx >= 0 ? -1 : 1;
+          const pullBackX = Math.max(
+            en.patrolMinX,
+            Math.min(en.patrolMaxX, en.x + awayDir * 2.2)
+          );
+          en.x = THREE.MathUtils.damp(en.x, pullBackX, 4.2, dt);
+          en.y = THREE.MathUtils.damp(en.y, en.homeY + 1.85, 5.5, dt);
+          en.stateTimer -= dt;
+          en.rig.setTelegraph(true);
+          if (en.stateTimer <= 0) {
+            en.state = 'attack';
+            en.stateTimer = enraged ? 0.58 : 0.64;
+            en.targetX = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, this.player.x));
+            en.targetY = Math.max(0.85, this.player.y + 0.5);
+            en.rig.setTelegraph(false);
+          }
+        } else if (en.state === 'attack') {
+          // Aggressive forward lunge dive toward player position
+          const chargeDamp = enraged ? 8.8 : 6.8;
+          en.x = THREE.MathUtils.damp(en.x, en.targetX, chargeDamp, dt);
+          en.y = THREE.MathUtils.damp(en.y, en.targetY, chargeDamp, dt);
+          en.x = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, en.x));
+          en.stateTimer -= dt;
+          if (en.stateTimer <= 0) {
+            en.state = 'recover';
+            en.stateTimer = enraged ? 0.52 : 0.62;
+            const awayDir: 1 | -1 = dx >= 0 ? -1 : 1;
+            en.targetX = Math.max(
+              en.patrolMinX,
+              Math.min(en.patrolMaxX, this.player.x + awayDir * (enraged ? 8.2 : 9.4))
+            );
+          }
+        } else {
+          // Retreat backward & ascend out of counter-attack range before weaving back in
+          en.x = THREE.MathUtils.damp(en.x, en.targetX, enraged ? 5.6 : 4.4, dt);
+          en.x = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, en.x));
+          en.y = THREE.MathUtils.damp(en.y, en.homeY + 0.85, 5.2, dt);
+          en.stateTimer -= dt;
+          if (en.stateTimer <= 0) {
+            en.state = 'patrol';
+            en.strafeDir = 1; // Advance again on next wave
+            en.strafeTimer = 0.85 + Math.random() * 0.55;
+            const chargeCd = 3.8 - tDiff * 1.9;
+            en.cooldown = enraged
+              ? Math.max(1.3, chargeCd * 0.72)
+              : Math.max(1.75, chargeCd);
+          }
+        }
       } else if (en.isFlying) {
-        // Air cyborg AI: bat zig-zag, crow dive-swoop, vulture stalk-and-strike
+        // Air cyborg AI: stay within original patrol zone [patrolMinX, patrolMaxX] (no endless chase)
+        en.chasing = false;
         if (en.rig.wings) {
           const flapSpd = en.kind === 'bat' ? 14 : en.kind === 'crow' ? 11 : 6.5;
           const flap = Math.sin(en.animTime * flapSpd) * 0.5;
@@ -2480,49 +3299,57 @@ export class GameEngine3D {
           en.rig.wings[1].rotation.x = -flap;
         }
         if (en.state === 'patrol') {
-          const spd = (en.kind === 'crow' ? 5.2 : 3.6) * this.enemySpeedMult;
+          const spd = (en.kind === 'crow' ? 4.8 : 3.4) * this.enemySpeedMult;
           en.x += en.facing * spd * dt;
           if (en.x >= en.patrolMaxX) en.facing = -1;
           if (en.x <= en.patrolMinX) en.facing = 1;
           en.y = en.homeY + Math.sin(en.animTime * (en.kind === 'bat' ? 4.5 : 2.4)) * 0.7;
 
-          if (en.kind !== 'bat' && dist < 8.5 && en.cooldown <= 0) {
+          if (
+            canEngagePlayer &&
+            (en.kind === 'crow' || en.kind === 'vulture') &&
+            dist < 9.5 &&
+            en.cooldown <= 0 &&
+            this.player.x >= en.patrolMinX - 2 &&
+            this.player.x <= en.patrolMaxX + 2
+          ) {
             en.state = 'telegraph';
             en.stateTimer = 0.45;
             en.facing = dx >= 0 ? 1 : -1;
             en.targetX = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, this.player.x));
-            en.targetY = Math.max(1.1, this.player.y + 1.0);
+            en.targetY = Math.max(0.95, this.player.y + 0.9);
             en.rig.setTelegraph(true);
           }
         } else if (en.state === 'telegraph') {
           en.stateTimer -= dt;
           if (en.stateTimer <= 0) {
             en.state = 'attack';
-            en.stateTimer = 0.52;
+            en.stateTimer = 0.55;
             en.rig.setTelegraph(false);
           }
         } else if (en.state === 'attack') {
-          en.x = THREE.MathUtils.damp(en.x, en.targetX, 6.5, dt);
-          en.y = THREE.MathUtils.damp(en.y, en.targetY, 6.5, dt);
+          en.x = THREE.MathUtils.damp(en.x, en.targetX, 6.2, dt);
+          en.y = THREE.MathUtils.damp(en.y, en.targetY, 6.2, dt);
+          en.x = Math.max(en.patrolMinX, Math.min(en.patrolMaxX, en.x));
           en.stateTimer -= dt;
           if (en.stateTimer <= 0) {
             en.state = 'recover';
-            en.stateTimer = 0.65;
+            en.stateTimer = 0.6;
           }
         } else {
           en.y = THREE.MathUtils.damp(en.y, en.homeY, 4.2, dt);
           en.stateTimer -= dt;
           if (en.stateTimer <= 0) {
             en.state = 'patrol';
-            en.cooldown = 1.6 * this.enemyCdMult;
+            en.cooldown = 1.9 * this.enemyCdMult;
           }
         }
         if (en.cooldown > 0) en.cooldown -= dt;
 
-        // Air cyborgs throw stone rocks down when flying near or above Umar!
+        // Air cyborgs throw stone rocks down only when barrier is cleared, unlocked & nearby
         en.fireCooldown -= dt;
-        if (dist < 13.5 && en.y > this.player.y + 1.1 && en.fireCooldown <= 0) {
-          en.fireCooldown = Math.max(1.8, (en.kind === 'vulture' ? 2.5 : 3.2) * this.enemyCdMult);
+        if (canEngagePlayer && dist < 13.5 && en.y > this.player.y + 1.1 && en.fireCooldown <= 0) {
+          en.fireCooldown = Math.max(1.6, (en.kind === 'vulture' ? 2.5 : 3.2) * this.enemyCdMult);
           en.facing = dx >= 0 ? 1 : -1;
           this.spawnAirRockDrop(en);
         }
@@ -2542,7 +3369,12 @@ export class GameEngine3D {
           en.x += en.facing * baseSpd * this.enemySpeedMult * dt;
           if (en.x >= en.patrolMaxX) en.facing = -1;
           if (en.x <= en.patrolMinX) en.facing = 1;
-          if (dist < 7.2 && Math.abs(this.player.y - en.y) < 2.2 && en.cooldown <= 0) {
+          if (
+            canEngagePlayer &&
+            dist < 7.2 &&
+            Math.abs(this.player.y - en.y) < 2.2 &&
+            en.cooldown <= 0
+          ) {
             en.state = 'telegraph';
             en.stateTimer = Math.max(0.3, 0.48 * this.enemyCdMult);
             en.facing = dx >= 0 ? 1 : -1;
@@ -2569,9 +3401,10 @@ export class GameEngine3D {
         }
         if (en.cooldown > 0) en.cooldown -= dt;
 
-        // Ground cyborgs fire glowing energy/venom shots from their mouth!
+        // Ground cyborgs fire glowing energy/venom shots only when barrier is cleared & unlocked
         en.fireCooldown -= dt;
         if (
+          canEngagePlayer &&
           dist < 17.5 &&
           dist > 2.2 &&
           Math.abs(this.player.y - en.y) < 5.5 &&
@@ -2607,7 +3440,15 @@ export class GameEngine3D {
       }
 
       en.rig.root.position.set(en.x, en.y, 0);
-      en.rig.root.rotation.y = en.facing === 1 ? 0 : Math.PI;
+      en.rig.animate({
+        state: en.state,
+        animTime: en.animTime,
+        dt,
+        facing: en.facing,
+        enraged: en.kind === 'dragon' && en.hp < en.maxHp * 0.5,
+        hitFlash: en.hitFlash > 0,
+        shooting: en.shootAnimTimer > 0,
+      });
       en.rig.shieldRing.rotation.y += dt * 1.9;
       en.statusSprite.position.set(en.x, en.y + en.height + 0.85, 0);
 
@@ -2625,24 +3466,54 @@ export class GameEngine3D {
             : en.kind === 'scorpion'
             ? 15
             : 12;
-        this.damagePlayer(Math.round(baseDmg * this.enemyDmgMult), this.player.x < en.x ? -1 : 1);
+        this.damagePlayer(
+          Math.max(1, Math.round(baseDmg * this.enemyDmgMult * this.gameConfig.enemyDamageMult)),
+          this.player.x < en.x ? -1 : 1
+        );
       }
     }
 
     // 6) Projectiles update (player arrows/bolts, ground mouth shots, & air falling rocks)
+    const activeBarrierX = this.getActiveBarrierX();
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
+      const prevX = p.x;
       p.life -= dt;
       if (p.gravity) p.vy -= p.gravity * dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
-      p.mesh.position.set(p.x, p.y, 0);
+      p.mesh.position.set(p.x, p.y, p.isSprite ? 0.09 : 0);
       if (p.spin) {
         p.mesh.rotation.z += dt * 7.5;
         p.mesh.rotation.x += dt * 4.2;
       }
 
       let remove = p.life <= 0 || p.y < -1.8 || p.y > 16;
+
+      // Neither player nor enemy projectiles can pass through an active ayat barrier
+      if (!remove && activeBarrierX !== null) {
+        const hitBarrier =
+          (prevX <= activeBarrierX + p.radius && p.x >= activeBarrierX - p.radius) ||
+          (prevX >= activeBarrierX - p.radius && p.x <= activeBarrierX + p.radius);
+        if (hitBarrier) {
+          this.spawnBurst(
+            activeBarrierX,
+            p.y,
+            0,
+            p.fromPlayer ? 0xfde047 : p.isRock ? 0xa8a29e : 0x38bdf8,
+            6,
+            4.2
+          );
+          if (p.fromPlayer) {
+            sfx.armorDeflect();
+            if (this.armorWarnCooldown <= 0) {
+              this.armorWarnCooldown = 1.1;
+              this.showToast(`Butuh Ayat ${this.ayatCollectedCount + 1}`);
+            }
+          }
+          remove = true;
+        }
+      }
 
       // Dropped rocks shatter when hitting solid ground or moving blocks
       if (!remove && p.isRock) {
@@ -2665,9 +3536,10 @@ export class GameEngine3D {
             Math.abs(p.x - en.x) < en.halfW + p.radius &&
             Math.abs(p.y - (en.y + en.height * 0.5)) < en.height * 0.7 + p.radius
           ) {
+            const lockedBeforeHit = this.isEnemyLocked(en);
             this.hitEnemy(en, p.damage);
             p.pierce -= 1;
-            if (en.requiredTier > this.player.weaponTier || p.pierce <= 0) {
+            if (lockedBeforeHit || p.pierce <= 0) {
               remove = true;
               break;
             }
@@ -2688,7 +3560,9 @@ export class GameEngine3D {
 
       if (remove) {
         this.scene.remove(p.mesh);
-        (p.mesh.material as THREE.Material).dispose();
+        if (p.isSprite) {
+          (p.mesh.material as THREE.Material).dispose();
+        }
         this.projectiles.splice(i, 1);
       }
     }
@@ -2715,9 +3589,15 @@ export class GameEngine3D {
       pt.mesh.position.y += pt.vy * dt;
       pt.mesh.position.z += pt.vz * dt;
       const ratio = Math.max(0, pt.life / pt.maxLife);
-      pt.mesh.scale.setScalar(pt.scale0 * ratio);
+      if (pt.isDust && pt.fadeMat) {
+        pt.mesh.scale.setScalar(pt.scale0 * (0.85 + (1 - ratio) * 0.75));
+        pt.fadeMat.opacity = 0.6 * ratio;
+      } else {
+        pt.mesh.scale.setScalar(pt.scale0 * ratio);
+      }
       if (pt.life <= 0) {
         this.scene.remove(pt.mesh);
+        if (pt.fadeMat) pt.fadeMat.dispose();
         this.particles.splice(i, 1);
       }
     }
@@ -2749,6 +3629,7 @@ export class GameEngine3D {
 
   private emitHud(): void {
     const boss = this.enemies.find((e) => e.kind === 'dragon');
+    const bossActive = !!boss && boss.alive && this.ayatCollectedCount >= this.pedestals.length;
     const meta = this.meta;
     const nearPedestalIndex = this.findNearPedestalIndex();
     const nearGate = this.isNearGate();
@@ -2773,9 +3654,13 @@ export class GameEngine3D {
       nearPedestalIndex,
       nearGate,
       gateUnlocked: this.gateUnlocked,
-      bossHp: boss && boss.alive ? Math.round(boss.hp) : 0,
-      bossMaxHp: boss ? boss.maxHp : 0,
-      bossName: boss ? 'Raja Naga Cyborg' : '',
+      bossHp: bossActive ? Math.round(boss!.hp) : 0,
+      bossMaxHp: bossActive ? boss!.maxHp : 0,
+      bossName: bossActive
+        ? meta?.hasBoss
+          ? 'Raja Naga Cyborg'
+          : `Raja Cyborg St.${meta?.stage ?? 1}`
+        : '',
       toastText: this.toastText,
       muted: sfx.isMuted(),
       stageTimerSec: Math.floor(this.stageTimerSec),

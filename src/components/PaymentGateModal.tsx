@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { doc, onSnapshot } from 'firebase/firestore';
 import {
   Check,
   Clock,
@@ -11,26 +10,25 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
-import { db } from '../firebase/config';
 import {
   DEFAULT_PAYMENT_SETTINGS,
+  DEFAULT_WA_TEMPLATE,
   fetchPaymentSettings,
   redeemLicenseForDevice,
   submitPaymentOrder,
-  type PaymentOrder,
   type PaymentSettings,
 } from '../firebase/licenseService';
 import {
-  getDeviceLabel,
-  getStoredOrderId,
+  generateOrderId,
+  getPendingOrderStatus,
+  setPendingOrderStatus,
   setStoredLicenseCode,
-  setStoredOrderId,
 } from '../utils/deviceId';
-
-import type { TrialPhase } from '../firebase/trialService';
+import { formatTrialDurationLabel, type TrialPhase } from '../firebase/trialService';
 
 interface PaymentGateModalProps {
   trialStatus?: TrialPhase;
+  trialMinutes?: number;
   startingTrial?: boolean;
   onStartTrial?: () => void;
   onUnlockedByLicense: (code: string) => void;
@@ -41,12 +39,29 @@ interface PaymentGateModalProps {
   onClose: () => void;
 }
 
+interface SessionTransferSummary {
+  orderId: string;
+  buyerName: string;
+  buyerContact: string;
+  transferNote: string;
+  amountIdr: number;
+}
+
 function formatRupiah(amount: number): string {
   return `Rp ${amount.toLocaleString('id-ID')}`;
 }
 
+function buildSafeWaHref(rawPhone: string, message: string): string | null {
+  const digits = rawPhone.replace(/\D/g, '');
+  if (!digits) return null;
+  const normalized = digits.startsWith('0') ? `62${digits.slice(1)}` : digits;
+  if (normalized.length < 9 || normalized.length > 15) return null;
+  return `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
+}
+
 export function PaymentGateModal({
   trialStatus = 'none',
+  trialMinutes = 1440,
   startingTrial = false,
   onStartTrial,
   onUnlockedByLicense,
@@ -56,6 +71,7 @@ export function PaymentGateModal({
   onOpenAdminPanel,
   onClose,
 }: PaymentGateModalProps) {
+  const trialDurationLabel = formatTrialDurationLabel(trialMinutes);
   const [tab, setTab] = useState<'code' | 'pay'>('code');
   const [settings, setSettings] = useState<PaymentSettings>(DEFAULT_PAYMENT_SETTINGS);
   const [codeInput, setCodeInput] = useState('');
@@ -65,7 +81,7 @@ export function PaymentGateModal({
   });
   const [submitting, setSubmitting] = useState(false);
 
-  // First-run admin setup check (only when ADMIN_ACCESS_CODE secret isn't configured yet)
+  // Separated admin first-run setup (only shown from footer when ADMIN_ACCESS_CODE isn't configured)
   const [adminStatus, setAdminStatus] = useState<{ configured: boolean; loaded: boolean }>({
     configured: true,
     loaded: false,
@@ -73,14 +89,16 @@ export function PaymentGateModal({
   const [setupOpen, setSetupOpen] = useState(false);
   const [setupCode, setSetupCode] = useState('');
 
-  // Order form & live pending order tracking
+  // Buyer transfer form — PII stays strictly in React memory (never persisted to localStorage or public DB)
   const [buyerName, setBuyerName] = useState('');
   const [buyerContact, setBuyerContact] = useState('');
-  const [transferRef, setTransferRef] = useState('');
+  const [transferNote, setTransferNote] = useState('');
   const [orderError, setOrderError] = useState('');
-  const [activeOrderId, setActiveOrderId] = useState<string | null>(() => getStoredOrderId());
-  const [liveOrder, setLiveOrder] = useState<PaymentOrder | null>(null);
-  const [copiedKey, setCopiedKey] = useState<'rek' | 'code' | null>(null);
+
+  // Persisted local status only stores non-PII { orderId, status: 'MENUNGGU_VERIFIKASI' }
+  const [pendingStatus, setPendingStatus] = useState(() => getPendingOrderStatus());
+  const [sessionSummary, setSessionSummary] = useState<SessionTransferSummary | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'rek' | 'summary' | 'orderId' | null>(null);
 
   useEffect(() => {
     fetchPaymentSettings().then(setSettings);
@@ -92,38 +110,17 @@ export function PaymentGateModal({
       .catch(() => setAdminStatus({ configured: true, loaded: true }));
   }, []);
 
-  // Listen to this phone's own submitted order so player gets their code automatically when approved
-  useEffect(() => {
-    if (!activeOrderId) return;
-    const unsub = onSnapshot(
-      doc(db, 'orders', activeOrderId),
-      (snap) => {
-        if (snap.exists()) {
-          const data = { id: snap.id, ...(snap.data() as Omit<PaymentOrder, 'id'>) };
-          setLiveOrder(data);
-          if (data.status === 'approved' && data.licenseCode) {
-            setCodeInput(data.licenseCode);
-          }
-        }
-      },
-      () => {
-        // ignore listener errors cleanly
-      }
-    );
-    return unsub;
-  }, [activeOrderId]);
-
-  const copyText = (text: string, which: 'rek' | 'code') => {
+  const copyText = (text: string, which: 'rek' | 'summary' | 'orderId') => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedKey(which);
-    setTimeout(() => setCopiedKey(null), 1800);
+    window.setTimeout(() => setCopiedKey(null), 1800);
   };
 
-  const handleActivateCode = async (e?: React.FormEvent, overrideCode?: string) => {
+  const handleActivateCode = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const raw = (overrideCode ?? codeInput).trim();
+    const raw = codeInput.trim();
     if (!raw) {
-      setCodeStatus({ kind: 'error', text: 'Masukkan kode aktivasi atau kode admin.' });
+      setCodeStatus({ kind: 'error', text: 'Masukkan kode aktivasi yang diberikan admin.' });
       return;
     }
 
@@ -131,7 +128,7 @@ export function PaymentGateModal({
     setCodeStatus({ kind: 'idle', text: '' });
 
     try {
-      // If it doesn't look like a buyer JUZ30- license code, check server-side Admin passcode first
+      // Non-buyer codes are checked strictly on the server via /api/admin/verify-code
       if (!/^JUZ30-/i.test(raw)) {
         const res = await fetch('/api/admin/verify-code', {
           method: 'POST',
@@ -147,20 +144,18 @@ export function PaymentGateModal({
         if (json.ok && json.token) {
           setCodeStatus({ kind: 'ok', text: 'Akses Admin diterima! Selamat datang.' });
           setSubmitting(false);
-          setTimeout(() => onUnlockedByAdminCode(json.token!), 350);
+          window.setTimeout(() => onUnlockedByAdminCode(json.token!), 350);
           return;
         }
         if (json.needsSetup) {
           setAdminStatus({ configured: false, loaded: true });
-          setSetupOpen(true);
           setCodeStatus({
             kind: 'error',
-            text: json.error || 'Kode admin belum diatur pada server.',
+            text: 'Kode aktivasi tidak valid. Gunakan kode JUZ30-XXXX-YYYY dari admin.',
           });
           setSubmitting(false);
           return;
         }
-        // Not a valid admin code — still fall through to Firestore license check in case admin created a custom code
         if (res.status === 401 || res.status === 429) {
           setCodeStatus({
             kind: 'error',
@@ -171,13 +166,15 @@ export function PaymentGateModal({
         }
       }
 
-      // Single-device Firestore atomic license claim
+      // Buyer activation code verified against admin-controlled Firestore license records (atomic transaction)
       const result = await redeemLicenseForDevice(raw);
       if (result.ok && result.code) {
         setStoredLicenseCode(result.code);
-        setStoredOrderId(null);
+        setPendingOrderStatus(null);
+        setPendingStatus(null);
+        setSessionSummary(null);
         setCodeStatus({ kind: 'ok', text: result.message });
-        setTimeout(() => onUnlockedByLicense(result.code!), 400);
+        window.setTimeout(() => onUnlockedByLicense(result.code!), 400);
       } else {
         setCodeStatus({ kind: 'error', text: result.message });
       }
@@ -209,8 +206,8 @@ export function PaymentGateModal({
       if (json.ok && json.token) {
         setAdminStatus({ configured: true, loaded: true });
         setSetupOpen(false);
-        setCodeStatus({ kind: 'ok', text: 'Kode admin berhasil disimpan! Akses bebas aktif.' });
-        setTimeout(() => onUnlockedByAdminCode(json.token!), 350);
+        setCodeStatus({ kind: 'ok', text: 'Kode admin berhasil disimpan! Akses admin aktif.' });
+        window.setTimeout(() => onUnlockedByAdminCode(json.token!), 350);
       } else {
         setCodeStatus({ kind: 'error', text: json.error || 'Gagal menyimpan kode admin.' });
       }
@@ -221,69 +218,117 @@ export function PaymentGateModal({
     }
   };
 
-  const handleSubmitOrder = async (e: React.FormEvent) => {
+  const handleConfirmTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
     setOrderError('');
-    if (buyerName.trim().length < 2) {
-      setOrderError('Nama lengkap wajib diisi.');
+
+    const cleanName = buyerName.trim().slice(0, 80);
+    const cleanPhone = buyerContact.trim().slice(0, 32);
+    const cleanNote = transferNote.trim().slice(0, 120);
+
+    if (cleanName.length < 2) {
+      setOrderError('Nama lengkap pembeli wajib diisi.');
       return;
     }
-    if (buyerContact.trim().length < 5) {
-      setOrderError('Nomor WhatsApp wajib diisi agar admin dapat mengirim konfirmasi.');
+    if (cleanPhone.replace(/\D/g, '').length < 8) {
+      setOrderError('Nomor WhatsApp aktif wajib diisi dengan benar.');
       return;
     }
-    setSubmitting(true);
+
+    const orderId = generateOrderId();
+    // Save ONLY non-PII status locally (does NOT unlock the game)
+    const statusRecord = { orderId, status: 'MENUNGGU_VERIFIKASI' as const };
+    setPendingOrderStatus(statusRecord);
+    setPendingStatus(statusRecord);
+
+    // Keep full summary solely in React session memory for copy / WhatsApp handoff
+    setSessionSummary({
+      orderId,
+      buyerName: cleanName,
+      buyerContact: cleanPhone,
+      transferNote: cleanNote,
+      amountIdr: settings.priceIdr,
+    });
+
+    // Sync live to Firestore orders collection so Admin Tab 4 receives it immediately
     try {
-      const orderId = await submitPaymentOrder({
-        buyerName,
-        buyerContact,
-        transferRef,
+      await submitPaymentOrder({
+        orderId,
+        buyerName: cleanName,
+        buyerContact: cleanPhone,
+        transferRef: cleanNote,
+        amount: settings.priceIdr,
       });
-      setStoredOrderId(orderId);
-      setActiveOrderId(orderId);
-    } catch {
-      setOrderError('Gagal mengirim konfirmasi pembayaran. Coba beberapa saat lagi.');
-    } finally {
-      setSubmitting(false);
+    } catch (err) {
+      console.warn('Order saved locally only (cloud sync unavailable):', err);
     }
   };
 
-  const waHref = (() => {
-    const cleanPhone = settings.whatsapp.replace(/\D/g, '');
-    if (!cleanPhone) return null;
-    const phone = cleanPhone.startsWith('0') ? `62${cleanPhone.slice(1)}` : cleanPhone;
-    const text = encodeURIComponent(
-      `Assalamu'alaikum Admin Jejak Juz 30, saya sudah transfer ${formatRupiah(
-        settings.priceIdr
-      )} ke BSI.\nNama: ${liveOrder?.buyerName ?? buyerName}\nID Pesanan: ${
-        activeOrderId ?? ''
-      }\nMohon verifikasi untuk kode aktivasi HP saya.`
-    );
-    return `https://wa.me/${phone}?text=${text}`;
+  const resetPendingOrder = () => {
+    setPendingOrderStatus(null);
+    setPendingStatus(null);
+    setSessionSummary(null);
+    setOrderError('');
+  };
+
+  const summaryText = (() => {
+    if (sessionSummary) {
+      const tpl = settings.waTemplate?.trim() || DEFAULT_WA_TEMPLATE;
+      return tpl
+        .replaceAll('{orderId}', sessionSummary.orderId)
+        .replaceAll('{nominal}', formatRupiah(sessionSummary.amountIdr))
+        .replaceAll('{bank}', settings.bankName)
+        .replaceAll('{nama}', sessionSummary.buyerName)
+        .replaceAll('{wa}', sessionSummary.buyerContact)
+        .replaceAll('{catatan}', sessionSummary.transferNote || '-');
+    }
+    if (pendingStatus) {
+      return [
+        "Assalamu'alaikum Admin Jejak Juz 30,",
+        'Saya ingin menindaklanjuti konfirmasi transfer:',
+        `• Order ID: ${pendingStatus.orderId}`,
+        `• Nominal: ${formatRupiah(settings.priceIdr)} (${settings.bankName})`,
+        '• Status: MENUNGGU_VERIFIKASI',
+        '',
+        'Mohon info status verifikasi & kode aktivasi. Terima kasih.',
+      ].join('\n');
+    }
+    return '';
   })();
+
+  const waHref = summaryText ? buildSafeWaHref(settings.whatsapp, summaryText) : null;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#070b14]/88 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#070b14]/88 p-3 sm:p-4"
+      style={{
+        paddingTop: 'max(0.75rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+        paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+      }}
     >
-      <div className="flex max-h-[92vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[#d9a441]/55 bg-[#121a2d] shadow-2xl">
+      <div className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[#d9a441]/55 bg-[#121a2d] shadow-2xl">
         {/* Header */}
-        <div className="flex items-start justify-between border-b border-[#d9a441]/25 bg-[#0e1525] px-5 py-4">
-          <div>
-            <h2 className="font-display text-lg font-bold text-[#fde68a]">
+        <div className="flex items-start justify-between gap-2 border-b border-[#d9a441]/25 bg-[#0e1525] px-4 py-3.5 sm:px-5 sm:py-4">
+          <div className="min-w-0">
+            <h2 className="font-display text-base font-bold text-[#fde68a] sm:text-lg">
               Aktivasi Akses Jejak Juz 30
             </h2>
-            <p className="mt-0.5 flex items-center gap-1.5 text-xs text-[#cbd5e1]">
-              <Smartphone className="h-3.5 w-3.5 text-[#10b981]" />
-              <span>1 kode hanya berlaku untuk 1 HP ({getDeviceLabel()})</span>
+            <p className="mt-1 flex items-start gap-1.5 text-[11px] leading-snug text-[#cbd5e1]">
+              <Smartphone className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#10b981]" />
+              <span>
+                Kode aktivasi berlaku untuk 1 akun/sesi terverifikasi; jika ganti HP atau bersihkan
+                cache, hubungi admin dengan menyertakan <span className="font-mono text-[#fde68a]">order_id</span>.
+              </span>
             </p>
           </div>
           <button
             onClick={onClose}
             aria-label="Tutup"
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 text-[#cbd5e1] hover:border-[#f5c451]"
+            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-white/15 text-[#cbd5e1] hover:border-[#f5c451]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -292,9 +337,13 @@ export function PaymentGateModal({
         {/* Segmented Tabs */}
         <div className="flex gap-1 border-b border-white/10 bg-[#0b1120] p-2">
           <button
-            onClick={() => setTab('code')}
+            type="button"
+            onClick={() => {
+              setSetupOpen(false);
+              setTab('code');
+            }}
             className={`flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-bold transition-colors ${
-              tab === 'code'
+              tab === 'code' && !setupOpen
                 ? 'bg-[#f5c451] text-[#141a24]'
                 : 'text-[#cbd5e1] hover:bg-[#162138]'
             }`}
@@ -303,9 +352,13 @@ export function PaymentGateModal({
             <span>Masukkan Kode</span>
           </button>
           <button
-            onClick={() => setTab('pay')}
+            type="button"
+            onClick={() => {
+              setSetupOpen(false);
+              setTab('pay');
+            }}
             className={`flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-bold transition-colors ${
-              tab === 'pay'
+              tab === 'pay' && !setupOpen
                 ? 'bg-[#f5c451] text-[#141a24]'
                 : 'text-[#cbd5e1] hover:bg-[#162138]'
             }`}
@@ -316,14 +369,16 @@ export function PaymentGateModal({
         </div>
 
         {/* Body */}
-        <div className="scroll-gold flex-1 overflow-y-auto px-5 py-5">
-          {/* Trial banner: offer 1-day free trial if unused, or explain auto-lock if expired */}
-          {trialStatus === 'none' && onStartTrial && (
+        <div className="scroll-gold flex-1 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5">
+          {/* Trial banner: preserved for buyers */}
+          {!setupOpen && trialStatus === 'none' && onStartTrial && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#10b981]/50 bg-[#06322b]/85 px-4 py-3">
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-bold text-[#a7f3d0]">Belum yakin? Coba Gratis 1 Hari!</div>
+                <div className="text-xs font-bold text-[#a7f3d0]">
+                  Belum yakin? Coba Gratis {trialDurationLabel}!
+                </div>
                 <div className="text-[11px] text-[#cbd5e1]">
-                  Otomatis terkunci setelah 24 jam. Hanya 1× per HP.
+                  Otomatis terkunci setelah {trialDurationLabel.toLowerCase()}. Hanya 1× per sesi perangkat.
                 </div>
               </div>
               <button
@@ -332,225 +387,235 @@ export function PaymentGateModal({
                 onClick={onStartTrial}
                 className="shrink-0 cursor-pointer rounded-lg bg-[#10b981] px-3.5 py-2 text-xs font-bold text-[#052e16] hover:bg-[#34d399] disabled:opacity-60"
               >
-                {startingTrial ? 'Membuka...' : 'Mulai Trial'}
+                {startingTrial ? 'Membuka...' : `Coba Gratis ${trialDurationLabel}`}
               </button>
             </div>
           )}
 
-          {trialStatus === 'expired' && (
+          {!setupOpen && trialStatus === 'expired' && (
             <div className="mb-4 rounded-xl border border-[#ef4444]/60 bg-[#450a0a]/80 px-4 py-3 text-xs leading-relaxed text-[#fecaca]">
-              <strong className="text-white">Masa trial gratis 1 hari telah berakhir.</strong>{' '}
-              Game terkunci otomatis. Silakan transfer{' '}
+              <strong className="text-white">
+                Masa trial gratis {trialDurationLabel.toLowerCase()} telah berakhir.
+              </strong>{' '}
+              Game terkunci otomatis. Silakan transfer manual{' '}
               <span className="font-bold text-[#fde68a]">{formatRupiah(settings.priceIdr)}</span> ke{' '}
-              <span className="font-bold text-white">BSI {settings.accountNumber}</span> untuk mengaktifkan akses permanen di HP ini.
+              <span className="font-bold text-white">{settings.bankName} {settings.accountNumber}</span> lalu konfirmasi ke WhatsApp Admin.
             </div>
           )}
 
-          {tab === 'code' ? (
-            <div>
-              {!setupOpen ? (
-                <form onSubmit={handleActivateCode} className="space-y-4">
-                  <div>
-                    <label className="mb-1.5 block text-xs font-semibold text-[#fde68a]">
-                      Kode Aktivasi Pembeli atau Kode Admin
-                    </label>
-                    <input
-                      type="text"
-                      value={codeInput}
-                      onChange={(e) => setCodeInput(e.target.value)}
-                      placeholder="Contoh: JUZ30-ABCD-1234"
-                      autoComplete="off"
-                      className="w-full rounded-lg border border-[#d9a441]/40 bg-[#0b1120] px-4 py-3 text-sm font-semibold tracking-wider text-[#fef3c7] placeholder:text-[#64748b] focus:border-[#f5c451] focus:outline-none"
-                    />
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-[#94a3b8]">
-                      Kode pembeli otomatis terkunci pada perangkat ini setelah diaktifkan dan tidak dapat digunakan di HP lainnya.
-                    </p>
-                  </div>
-
-                  {codeStatus.text && (
-                    <div
-                      className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
-                        codeStatus.kind === 'ok'
-                          ? 'border-[#10b981]/60 bg-[#064e3b]/60 text-[#a7f3d0]'
-                          : 'border-[#ef4444]/60 bg-[#7f1d1d]/40 text-[#fecaca]'
-                      }`}
-                    >
-                      {codeStatus.text}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="w-full cursor-pointer rounded-lg bg-[#10b981] px-5 py-3 text-sm font-bold text-[#052e16] transition-colors hover:bg-[#34d399] disabled:opacity-60"
-                  >
-                    {submitting ? 'Memverifikasi...' : 'Aktifkan & Mulai Bermain'}
-                  </button>
-
-                  {adminStatus.loaded && !adminStatus.configured && (
-                    <button
-                      type="button"
-                      onClick={() => setSetupOpen(true)}
-                      className="w-full cursor-pointer rounded-lg border border-[#d9a441]/40 bg-[#172138] px-4 py-2 text-xs font-semibold text-[#fde68a] hover:border-[#f5c451]"
-                    >
-                      Atur Kode Admin Pertama Kali
-                    </button>
-                  )}
-                </form>
-              ) : (
-                <form onSubmit={handleFirstRunAdminSetup} className="space-y-4">
-                  <div className="rounded-lg border border-[#d9a441]/40 bg-[#0b1120] p-3.5 text-xs leading-relaxed text-[#e8dfd0]">
-                    Kode admin server belum diatur. Tetapkan kode akses admin pertama kali (disimpan terenkripsi di server selama sesi aktif). Untuk permanen, atur{' '}
-                    <span className="font-semibold text-[#fde68a]">ADMIN_ACCESS_CODE</span> di Settings → Secrets.
-                  </div>
-                  <input
-                    type="password"
-                    value={setupCode}
-                    onChange={(e) => setSetupCode(e.target.value)}
-                    placeholder="Masukkan kode admin pilihan Anda (min. 6 karakter)"
-                    className="w-full rounded-lg border border-[#d9a441]/40 bg-[#0b1120] px-4 py-3 text-sm text-[#fef3c7] focus:border-[#f5c451] focus:outline-none"
-                  />
-                  {codeStatus.text && (
-                    <div className="rounded-lg border border-[#ef4444]/60 bg-[#7f1d1d]/40 px-3 py-2 text-xs text-[#fecaca]">
-                      {codeStatus.text}
-                    </div>
-                  )}
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSetupOpen(false)}
-                      className="cursor-pointer rounded-lg border border-white/15 px-4 py-2.5 text-xs font-semibold text-[#cbd5e1]"
-                    >
-                      Batal
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={submitting}
-                      className="flex-1 cursor-pointer rounded-lg bg-[#f5c451] px-4 py-2.5 text-xs font-bold text-[#141a24]"
-                    >
-                      Simpan Kode Admin
-                    </button>
-                  </div>
-                </form>
+          {setupOpen ? (
+            <form onSubmit={handleFirstRunAdminSetup} className="space-y-4">
+              <div className="rounded-lg border border-[#d9a441]/40 bg-[#0b1120] p-3.5 text-xs leading-relaxed text-[#e8dfd0]">
+                <strong className="text-[#fde68a]">Setup Admin Server (Khusus Pemilik).</strong>{' '}
+                Tetapkan kode akses admin pertama kali (disimpan terenkripsi di server selama sesi aktif). Untuk permanen, atur{' '}
+                <span className="font-semibold text-[#fde68a]">ADMIN_ACCESS_CODE</span> di Settings → Secrets.
+              </div>
+              <input
+                type="password"
+                value={setupCode}
+                onChange={(e) => setSetupCode(e.target.value)}
+                placeholder="Masukkan kode admin pilihan Anda (min. 6 karakter)"
+                className="w-full rounded-lg border border-[#d9a441]/40 bg-[#0b1120] px-4 py-3 text-sm text-[#fef3c7] focus:border-[#f5c451] focus:outline-none"
+              />
+              {codeStatus.text && (
+                <div className="rounded-lg border border-[#ef4444]/60 bg-[#7f1d1d]/40 px-3 py-2 text-xs text-[#fecaca]">
+                  {codeStatus.text}
+                </div>
               )}
-            </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSetupOpen(false)}
+                  className="cursor-pointer rounded-lg border border-white/15 px-4 py-2.5 text-xs font-semibold text-[#cbd5e1]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex-1 cursor-pointer rounded-lg bg-[#f5c451] px-4 py-2.5 text-xs font-bold text-[#141a24]"
+                >
+                  Simpan Kode Admin
+                </button>
+              </div>
+            </form>
+          ) : tab === 'code' ? (
+            <form onSubmit={handleActivateCode} className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-[#fde68a]">
+                  Kode Aktivasi dari Admin
+                </label>
+                <input
+                  type="text"
+                  value={codeInput}
+                  onChange={(e) => setCodeInput(e.target.value)}
+                  placeholder="Contoh: JUZ30-ABCD-1234"
+                  autoComplete="off"
+                  className="w-full rounded-lg border border-[#d9a441]/40 bg-[#0b1120] px-4 py-3 text-sm font-semibold tracking-wider text-[#fef3c7] placeholder:text-[#64748b] focus:border-[#f5c451] focus:outline-none"
+                />
+                <p className="mt-1.5 text-[11px] leading-relaxed text-[#94a3b8]">
+                  Kode diverifikasi ke server/daftar kode yang dikontrol admin setelah mutasi transfer dicek. Tidak ada kode bawaan di aplikasi.
+                </p>
+              </div>
+
+              {pendingStatus && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[#f59e0b]/40 bg-[#451a03]/45 px-3 py-2 text-[11px] text-[#fde68a]">
+                  <span>
+                    Status pesanan <span className="font-mono font-bold">{pendingStatus.orderId}</span>:{' '}
+                    <span className="font-bold">MENUNGGU_VERIFIKASI</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTab('pay')}
+                    className="shrink-0 cursor-pointer font-bold underline hover:text-white"
+                  >
+                    Detail
+                  </button>
+                </div>
+              )}
+
+              {codeStatus.text && (
+                <div
+                  className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+                    codeStatus.kind === 'ok'
+                      ? 'border-[#10b981]/60 bg-[#064e3b]/60 text-[#a7f3d0]'
+                      : 'border-[#ef4444]/60 bg-[#7f1d1d]/40 text-[#fecaca]'
+                  }`}
+                >
+                  {codeStatus.text}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full cursor-pointer rounded-lg bg-[#10b981] px-5 py-3 text-sm font-bold text-[#052e16] transition-colors hover:bg-[#34d399] disabled:opacity-60"
+              >
+                {submitting ? 'Memverifikasi...' : 'Aktifkan & Mulai Bermain'}
+              </button>
+            </form>
           ) : (
             <div className="space-y-4">
-              {/* BSI Bank Transfer Details Card */}
-              <div className="rounded-xl border border-[#10b981]/45 bg-[#0a1f1c] p-4">
-                <div className="flex items-center justify-between">
+              {/* Compact BSI Bank Transfer Details Card */}
+              <div className="rounded-xl border border-[#10b981]/45 bg-[#0a1f1c] p-3.5">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-[#6ee7b7]">{settings.bankName}</span>
                   <span className="text-sm font-extrabold text-[#fef3c7] tabular-nums">
                     {formatRupiah(settings.priceIdr)}
                   </span>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#071412] px-3 py-2.5">
-                  <div>
+                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[#071412] px-3 py-2">
+                  <div className="min-w-0">
                     <div className="text-base font-bold tracking-wider text-white tabular-nums">
                       {settings.accountNumber}
                     </div>
-                    <div className="text-xs text-[#a7f3d0]">a.n. {settings.accountHolder}</div>
+                    <div className="truncate text-[11px] text-[#a7f3d0]">
+                      a.n. {settings.accountHolder}
+                    </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => copyText(settings.accountNumber, 'rek')}
-                    className="flex cursor-pointer items-center gap-1 rounded-md border border-[#10b981]/50 bg-[#064e3b] px-2.5 py-1.5 text-xs font-semibold text-[#ecfdf5]"
+                    className="flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[#10b981]/50 bg-[#064e3b] px-2.5 py-1.5 text-xs font-semibold text-[#ecfdf5] hover:bg-[#047857]"
                   >
                     {copiedKey === 'rek' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                     <span>{copiedKey === 'rek' ? 'Tersalin' : 'Salin'}</span>
                   </button>
                 </div>
+                <p className="mt-2 text-[11px] leading-snug text-[#a7f3d0]/85">
+                  Pembayaran dilakukan secara transfer manual. Akses game tidak terbuka otomatis sebelum admin memverifikasi mutasi.
+                </p>
               </div>
 
-              {/* Active Pending/Approved Order View */}
-              {activeOrderId && liveOrder ? (
-                <div className="rounded-xl border border-[#d9a441]/45 bg-[#0b1120] p-4 text-center">
-                  {liveOrder.status === 'approved' && liveOrder.licenseCode ? (
-                    <>
-                      <div className="mx-auto mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#10b981]/20 text-[#34d399]">
-                        <Check className="h-5 w-5" />
+              {/* Pending Verification Summary View */}
+              {pendingStatus ? (
+                <div className="space-y-3 rounded-xl border border-[#f59e0b]/45 bg-[#0b1120] p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Clock className="h-5 w-5 text-[#f5c451]" />
+                      <div>
+                        <div className="text-xs font-bold text-[#fde68a]">MENUNGGU_VERIFIKASI</div>
+                        <div className="text-[11px] text-[#94a3b8]">Menunggu cek mutasi oleh admin</div>
                       </div>
-                      <h3 className="font-display text-base font-bold text-[#fde68a]">
-                        Pembayaran Disetujui!
-                      </h3>
-                      <p className="mt-1 text-xs text-[#cbd5e1]">
-                        Berikut kode aktivasi otomatis Anda (khusus untuk HP ini):
-                      </p>
-                      <div className="mt-3 flex items-center justify-center gap-2 rounded-lg border border-[#10b981]/50 bg-[#06241f] px-3 py-2.5">
-                        <span className="font-mono text-lg font-bold tracking-widest text-[#6ee7b7]">
-                          {liveOrder.licenseCode}
-                        </span>
-                        <button
-                          onClick={() => copyText(liveOrder.licenseCode, 'code')}
-                          className="cursor-pointer rounded bg-[#10b981]/20 p-1.5 text-[#a7f3d0]"
-                        >
-                          {copiedKey === 'code' ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-                        </button>
-                      </div>
-                      <button
-                        onClick={() => handleActivateCode(undefined, liveOrder.licenseCode)}
-                        disabled={submitting}
-                        className="mt-4 w-full cursor-pointer rounded-lg bg-[#10b981] px-4 py-3 text-sm font-bold text-[#052e16] hover:bg-[#34d399]"
-                      >
-                        Aktifkan & Kunci di HP Ini
-                      </button>
-                    </>
-                  ) : liveOrder.status === 'rejected' ? (
-                    <>
-                      <p className="text-sm font-bold text-[#fca5a5]">
-                        Pesanan belum dapat diverifikasi admin.
-                      </p>
-                      <p className="mt-1 text-xs text-[#cbd5e1]">
-                        Pastikan nominal Rp 20.000 sesuai, lalu ajukan konfirmasi ulang.
-                      </p>
-                      <button
-                        onClick={() => {
-                          setStoredOrderId(null);
-                          setActiveOrderId(null);
-                          setLiveOrder(null);
-                        }}
-                        className="mt-3 cursor-pointer rounded-lg bg-[#f5c451] px-4 py-2 text-xs font-bold text-[#141a24]"
-                      >
-                        Buat Konfirmasi Baru
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <Clock className="mx-auto mb-2 h-8 w-8 text-[#f5c451]" />
-                      <h3 className="text-sm font-bold text-[#fde68a]">
-                        Menunggu Verifikasi Admin
-                      </h3>
-                      <p className="mt-1 text-xs leading-relaxed text-[#cbd5e1]">
-                        ID Pesanan: <span className="font-mono font-semibold text-white">{activeOrderId}</span>
-                        <br />
-                        Kode aktivasi akan muncul otomatis di layar ini segera setelah admin menyetujui transfer Anda.
-                      </p>
-                      {waHref && (
-                        <a
-                          href={waHref}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mt-3 inline-flex items-center gap-2 rounded-lg bg-[#10b981] px-4 py-2 text-xs font-bold text-[#052e16] hover:bg-[#34d399]"
-                        >
-                          <MessageCircle className="h-4 w-4" />
-                          <span>Kirim Bukti Transfer via WhatsApp</span>
-                        </a>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(pendingStatus.orderId, 'orderId')}
+                      className="flex cursor-pointer items-center gap-1 rounded-md border border-white/15 bg-[#121a2d] px-2 py-1 text-[10px] font-mono font-bold text-[#fde68a] hover:border-[#f5c451]"
+                    >
+                      <span>{pendingStatus.orderId}</span>
+                      {copiedKey === 'orderId' ? (
+                        <Check className="h-3 w-3 text-[#34d399]" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
                       )}
+                    </button>
+                  </div>
+
+                  {/* Copyable summary box */}
+                  <div className="rounded-lg border border-white/10 bg-[#121a2d] p-3 text-left text-[11px] leading-relaxed text-[#e2e8f0]">
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="font-bold text-[#fde68a]">Ringkasan untuk WhatsApp Admin</span>
                       <button
-                        onClick={() => {
-                          setStoredOrderId(null);
-                          setActiveOrderId(null);
-                          setLiveOrder(null);
-                        }}
-                        className="mt-3 block w-full cursor-pointer text-[11px] text-[#94a3b8] hover:text-white"
+                        type="button"
+                        onClick={() => copyText(summaryText, 'summary')}
+                        className="flex cursor-pointer items-center gap-1 rounded bg-[#1e293b] px-2 py-0.5 text-[10px] font-semibold text-[#a7f3d0] hover:bg-[#334155]"
                       >
-                        Ganti / buat pesanan lain
+                        {copiedKey === 'summary' ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>{copiedKey === 'summary' ? 'Tersalin' : 'Salin'}</span>
                       </button>
-                    </>
+                    </div>
+                    <pre className="whitespace-pre-wrap break-words font-sans text-[11px] text-[#cbd5e1]">
+                      {summaryText}
+                    </pre>
+                  </div>
+
+                  {!sessionSummary && (
+                    <p className="text-[10px] leading-snug text-[#94a3b8]">
+                      Demi privasi, nama &amp; nomor WA tidak disimpan di penyimpanan perangkat. Hanya <span className="font-mono">order_id</span> dan status <span className="font-mono">MENUNGGU_VERIFIKASI</span> yang disimpan sementara.
+                    </p>
                   )}
+
+                  <div className="flex flex-col gap-2">
+                    {waHref ? (
+                      <a
+                        href={waHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-xs font-bold text-[#052e16] transition-colors hover:bg-[#34d399]"
+                      >
+                        <MessageCircle className="h-4 w-4" />
+                        <span>Kirim ke WhatsApp Admin</span>
+                      </a>
+                    ) : (
+                      <p className="rounded-lg border border-white/10 bg-[#121a2d] px-3 py-2 text-[11px] text-[#fde68a]">
+                        Nomor WhatsApp admin belum diatur di panel admin. Silakan salin ringkasan di atas lalu kirimkan ke admin.
+                      </p>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setTab('code')}
+                      className="w-full cursor-pointer rounded-lg border border-[#d9a441]/45 bg-[#172138] px-4 py-2 text-xs font-semibold text-[#fde68a] hover:border-[#f5c451]"
+                    >
+                      Sudah Dapat Kode? Masukkan Kode
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={resetPendingOrder}
+                      className="w-full cursor-pointer text-[11px] text-[#94a3b8] hover:text-white"
+                    >
+                      Buat ringkasan konfirmasi baru
+                    </button>
+                  </div>
                 </div>
               ) : (
-                <form onSubmit={handleSubmitOrder} className="space-y-3">
+                <form onSubmit={handleConfirmTransfer} className="space-y-3">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#cbd5e1]">
                       Nama Lengkap Pembeli
@@ -560,42 +625,51 @@ export function PaymentGateModal({
                       value={buyerName}
                       onChange={(e) => setBuyerName(e.target.value)}
                       placeholder="Nama sesuai pengirim transfer"
+                      maxLength={80}
                       className="w-full rounded-lg border border-white/15 bg-[#0b1120] px-3.5 py-2.5 text-sm text-white focus:border-[#f5c451] focus:outline-none"
                     />
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#cbd5e1]">
-                      Nomor WhatsApp Aktif
+                      Nomor WhatsApp
                     </label>
                     <input
                       type="tel"
                       value={buyerContact}
                       onChange={(e) => setBuyerContact(e.target.value)}
                       placeholder="0812xxxxxxxx"
+                      maxLength={32}
                       className="w-full rounded-lg border border-white/15 bg-[#0b1120] px-3.5 py-2.5 text-sm text-white focus:border-[#f5c451] focus:outline-none"
                     />
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#cbd5e1]">
-                      Catatan / Jam Transfer / 4 Digit Rek. Pengirim (Opsional)
+                      Catatan / Jam Transfer / 4 Digit Rek
                     </label>
                     <input
                       type="text"
-                      value={transferRef}
-                      onChange={(e) => setTransferRef(e.target.value)}
-                      placeholder="Misal: Transfer jam 14:20 a.n. Budi"
+                      value={transferNote}
+                      onChange={(e) => setTransferNote(e.target.value)}
+                      placeholder="Misal: Jam 14:20 · 4 digit akhir 7586"
+                      maxLength={120}
                       className="w-full rounded-lg border border-white/15 bg-[#0b1120] px-3.5 py-2.5 text-sm text-white focus:border-[#f5c451] focus:outline-none"
                     />
                   </div>
+
+                  <p className="text-[10px] leading-snug text-[#94a3b8]">
+                    Nama &amp; nomor WA hanya dipakai untuk menyiapkan pesan konfirmasi WhatsApp dan tidak disimpan ke penyimpanan publik.
+                  </p>
+
                   {orderError && (
                     <p className="text-xs font-medium text-[#fca5a5]">{orderError}</p>
                   )}
+
                   <button
                     type="submit"
-                    disabled={submitting}
-                    className="w-full cursor-pointer rounded-lg bg-[#f5c451] px-4 py-3 text-sm font-bold text-[#141a24] hover:bg-[#fde073] disabled:opacity-60"
+                    className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-[#f5c451] px-4 py-3 text-sm font-bold text-[#141a24] transition-colors hover:bg-[#fde073]"
                   >
-                    {submitting ? 'Mengirim...' : 'Saya Sudah Transfer — Minta Kode Otomatis'}
+                    <MessageCircle className="h-4 w-4" />
+                    <span>Konfirmasi Transfer ke WhatsApp Admin</span>
                   </button>
                 </form>
               )}
@@ -603,26 +677,42 @@ export function PaymentGateModal({
           )}
         </div>
 
-        {/* Footer: Google Admin shortcut */}
-        <div className="flex items-center justify-between border-t border-[#d9a441]/20 bg-[#0e1525] px-5 py-3 text-xs">
-          <span className="text-[#94a3b8]">Akses khusus pemilik?</span>
-          {isGoogleAdmin ? (
-            <button
-              onClick={onOpenAdminPanel}
-              className="flex cursor-pointer items-center gap-1.5 font-bold text-[#6ee7b7] hover:underline"
-            >
-              <ShieldCheck className="h-4 w-4" />
-              <span>Buka Panel Admin</span>
-            </button>
-          ) : (
-            <button
-              onClick={onSignInAdminGoogle}
-              className="flex cursor-pointer items-center gap-1.5 font-semibold text-[#fde68a] hover:underline"
-            >
-              <ShieldCheck className="h-4 w-4" />
-              <span>Masuk Admin (Google)</span>
-            </button>
-          )}
+        {/* Footer: strictly separated Admin access */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#d9a441]/20 bg-[#0e1525] px-4 py-3 text-xs sm:px-5">
+          <span className="text-[#94a3b8]">Menu terpisah pemilik</span>
+          <div className="flex items-center gap-3">
+            {adminStatus.loaded && !adminStatus.configured && !isGoogleAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCodeStatus({ kind: 'idle', text: '' });
+                  setSetupOpen(true);
+                }}
+                className="cursor-pointer text-[11px] font-medium text-[#cbd5e1] underline hover:text-[#fde68a]"
+              >
+                Setup Kode Admin
+              </button>
+            )}
+            {isGoogleAdmin ? (
+              <button
+                type="button"
+                onClick={onOpenAdminPanel}
+                className="flex cursor-pointer items-center gap-1.5 font-bold text-[#6ee7b7] hover:underline"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>Buka Panel Admin</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onSignInAdminGoogle}
+                className="flex cursor-pointer items-center gap-1.5 font-semibold text-[#fde68a] hover:underline"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>Masuk Admin (Google)</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

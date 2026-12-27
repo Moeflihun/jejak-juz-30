@@ -116,13 +116,18 @@ function finalizeColorTex(canvas: HTMLCanvasElement, maxAnisotropy: number): THR
 export function createPBRTextureSet(
   kind: PBRMaterialKey,
   maxAnisotropy: number,
-  palette?: { base?: string; mortar?: string; accent?: string }
+  palette?: { base?: string; mortar?: string; accent?: string },
+  texSize: 128 | 256 = 256
 ): PBRTextureSet {
-  const size = 256;
+  const baseSize = 256;
+  const size = texSize === 128 ? 128 : 256;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
+  if (size !== baseSize) {
+    ctx.scale(size / baseSize, size / baseSize);
+  }
   const height = new Float32Array(size * size);
   const rough = new Float32Array(size * size);
 
@@ -131,7 +136,7 @@ export function createPBRTextureSet(
     const mortar = palette?.mortar ?? '#7b6851';
     const accent = palette?.accent ?? '#d9a441';
     ctx.fillStyle = base;
-    ctx.fillRect(0, 0, size, size);
+    ctx.fillRect(0, 0, baseSize, baseSize);
 
     // Warm mineral speckles & wind ripples
     for (let y = 0; y < size; y++) {
@@ -153,28 +158,32 @@ export function createPBRTextureSet(
     // Carved sandstone ashlar seams (imprinted into height & roughness)
     ctx.strokeStyle = mortar;
     ctx.lineWidth = 4;
-    for (let by = 0; by < size; by += 64) {
+    for (let by = 0; by < baseSize; by += 64) {
       ctx.beginPath();
       ctx.moveTo(0, by);
-      ctx.lineTo(size, by);
+      ctx.lineTo(baseSize, by);
       ctx.stroke();
       const offset = (by / 64) % 2 === 0 ? 0 : 64;
-      for (let bx = offset; bx < size; bx += 128) {
+      for (let bx = offset; bx < baseSize; bx += 128) {
         ctx.beginPath();
         ctx.moveTo(bx, by);
         ctx.lineTo(bx, by + 64);
         ctx.stroke();
-        for (let dy = 0; dy < 64; dy++) {
+        const sbx = Math.floor((bx * size) / baseSize);
+        const sby = Math.floor((by * size) / baseSize);
+        const stepH = Math.floor((64 * size) / baseSize);
+        for (let dy = 0; dy < stepH; dy++) {
           for (let t = -2; t <= 2; t++) {
-            const px = ((bx + t) % size + size) % size;
-            const py = (by + dy) % size;
+            const px = ((sbx + t) % size + size) % size;
+            const py = (sby + dy) % size;
             height[py * size + px] = 0.18;
             rough[py * size + px] = 0.94;
           }
         }
       }
+      const sby = Math.floor((by * size) / baseSize);
       for (let t = -2; t <= 2; t++) {
-        const py = ((by + t) % size + size) % size;
+        const py = ((sby + t) % size + size) % size;
         for (let x = 0; x < size; x++) {
           height[py * size + x] = 0.18;
           rough[py * size + x] = 0.94;
@@ -249,13 +258,13 @@ export function createPBRTextureSet(
     const base = palette?.base ?? '#7a4f2d';
     const plankSeam = palette?.mortar ?? '#3a2212';
     ctx.fillStyle = base;
-    ctx.fillRect(0, 0, size, size);
+    ctx.fillRect(0, 0, baseSize, baseSize);
 
     const plankH = 32;
-    for (let py = 0; py < size; py += plankH) {
+    for (let py = 0; py < baseSize; py += plankH) {
       const shade = ((py / plankH) % 3) * 0.06 - 0.06;
       ctx.fillStyle = shade > 0 ? `rgba(255,220,180,${shade})` : `rgba(20,10,5,${-shade})`;
-      ctx.fillRect(0, py, size, plankH);
+      ctx.fillRect(0, py, baseSize, plankH);
 
       // Wood grain lines
       ctx.strokeStyle = 'rgba(42,24,10,0.28)';
@@ -263,7 +272,7 @@ export function createPBRTextureSet(
       for (let g = 4; g < plankH; g += 5) {
         ctx.beginPath();
         ctx.moveTo(0, py + g);
-        for (let x = 0; x <= size; x += 32) {
+        for (let x = 0; x <= baseSize; x += 32) {
           const wave = Math.sin(x * 0.04 + g + py) * 1.8;
           ctx.lineTo(x, py + g + wave);
         }
@@ -271,10 +280,10 @@ export function createPBRTextureSet(
       }
       // Plank seam
       ctx.fillStyle = plankSeam;
-      ctx.fillRect(0, py, size, 3);
+      ctx.fillRect(0, py, baseSize, 3);
       // Nail rivets
       ctx.fillStyle = '#2b2420';
-      const jointX = ((py / plankH) % 2 === 0 ? 48 : 176);
+      const jointX = (py / plankH) % 2 === 0 ? 48 : 176;
       ctx.fillRect(jointX - 1, py, 2, plankH);
       ctx.beginPath();
       ctx.arc(jointX - 10, py + 10, 2.2, 0, Math.PI * 2);
@@ -284,8 +293,9 @@ export function createPBRTextureSet(
       ctx.fill();
     }
 
+    const sPlankH = Math.max(8, Math.floor((plankH * size) / baseSize));
     for (let y = 0; y < size; y++) {
-      const seam = y % plankH < 3 ? 0.12 : 0.6;
+      const seam = y % sPlankH < 2 ? 0.12 : 0.6;
       for (let x = 0; x < size; x++) {
         const grain = Math.sin(y * 0.75 + Math.sin(x * 0.05) * 2) * 0.1;
         height[y * size + x] = seam + grain;
@@ -388,24 +398,24 @@ export function createPBRTextureSet(
   if (kind === 'metal') {
     const base = palette?.base ?? '#374151';
     ctx.fillStyle = base;
-    ctx.fillRect(0, 0, size, size);
+    ctx.fillRect(0, 0, baseSize, baseSize);
 
     // Brushed metallic horizontal streaks
-    for (let y = 0; y < size; y++) {
+    for (let y = 0; y < baseSize; y++) {
       const streak = (hash2(0, y, 101) - 0.5) * 18;
       ctx.fillStyle = streak > 0 ? `rgba(255,255,255,${streak / 255})` : `rgba(0,0,0,${-streak / 255})`;
-      ctx.fillRect(0, y, size, 1);
+      ctx.fillRect(0, y, baseSize, 1);
     }
 
     // Armor panel seams & corner rivets
     ctx.strokeStyle = 'rgba(10,14,20,0.75)';
     ctx.lineWidth = 3;
-    ctx.strokeRect(4, 4, size - 8, size - 8);
+    ctx.strokeRect(4, 4, baseSize - 8, baseSize - 8);
     ctx.beginPath();
     ctx.moveTo(0, 128);
-    ctx.lineTo(size, 128);
+    ctx.lineTo(baseSize, 128);
     ctx.moveTo(128, 0);
-    ctx.lineTo(128, size);
+    ctx.lineTo(128, baseSize);
     ctx.stroke();
 
     const rivets = [
@@ -421,9 +431,10 @@ export function createPBRTextureSet(
       ctx.fill();
     }
 
+    const half = Math.floor(size / 2);
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
-        const seam = x < 4 || x > 251 || y < 4 || y > 251 || Math.abs(x - 128) < 3 || Math.abs(y - 128) < 3;
+        const seam = x < 3 || x > size - 4 || y < 3 || y > size - 4 || Math.abs(x - half) < 2 || Math.abs(y - half) < 2;
         const brush = (hash2(0, y, 103) - 0.5) * 0.08;
         height[y * size + x] = seam ? 0.15 : 0.65 + brush;
         rough[y * size + x] = seam ? 0.85 : 0.28 + Math.abs(brush) * 1.4;

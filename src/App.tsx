@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { ArrowRight, Home, Map, Play, RotateCcw, Sparkles } from 'lucide-react';
+import { ArrowRight, Home, Map, Megaphone, Play, RotateCcw, ShieldCheck, Sparkles, Wrench } from 'lucide-react';
 import { sfx } from './audio/sfx';
 import { AdminPanel } from './components/AdminPanel';
 import { GameHud } from './components/GameHud';
@@ -16,16 +16,34 @@ import {
   type AyatCheckpoint,
 } from './data/juz30';
 import { ADMIN_EMAIL, auth, googleProvider, testConnection } from './firebase/config';
-import { verifyStoredLicense } from './firebase/licenseService';
+import {
+  loadLocalGameConfig,
+  subscribeGameConfig,
+  type GameConfig,
+} from './firebase/gameConfigService';
+import {
+  DEFAULT_PAYMENT_SETTINGS,
+  subscribePaymentSettings,
+  verifyStoredLicense,
+  type PaymentSettings,
+} from './firebase/licenseService';
 import {
   checkDeviceTrialStatus,
   formatTrialRemaining,
+  resetDeviceTrialForAdmin,
   startDeviceFreeTrial,
   type TrialState,
 } from './firebase/trialService';
 import { GameEngine3D } from './game/engine3d';
 import type { AyatItem, GamePhase, HudSnapshot, SavedProgress } from './types/game';
 import { getStoredLicenseCode, setStoredLicenseCode } from './utils/deviceId';
+import {
+  getInitialGraphicsQuality,
+  GRAPHICS_ORDER,
+  GRAPHICS_PRESETS,
+  saveGraphicsQuality,
+  type GraphicsQuality,
+} from './utils/graphicsQuality';
 import { isTouchDevice, tryLockLandscapeFullscreen } from './utils/orientation';
 import { loadProgress, saveProgress } from './utils/storage';
 
@@ -77,6 +95,8 @@ export default function App() {
   const [phase, setPhase] = useState<GamePhase>('TITLE');
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [muted, setMuted] = useState(false);
+  const [graphicsInit] = useState(() => getInitialGraphicsQuality());
+  const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>(graphicsInit.quality);
 
   const [currentStage, setCurrentStage] = useState<number>(1);
   const [surahAyat, setSurahAyat] = useState<AyatItem[]>([]);
@@ -99,15 +119,24 @@ export default function App() {
   const [startingTrial, setStartingTrial] = useState(false);
   const [showPaymentGate, setShowPaymentGate] = useState(false);
   const [showAdminPanel, setShowAdminPanel] = useState(false);
+  const [adminInvincible, setAdminInvincible] = useState(false);
+  const [adminTrialBypass, setAdminTrialBypass] = useState(false);
+  const [gameConfig, setGameConfig] = useState<GameConfig>(() => loadLocalGameConfig());
+  const [paymentSettings, setPaymentSettings] = useState<PaymentSettings>(DEFAULT_PAYMENT_SETTINGS);
   const [pendingStageAfterUnlock, setPendingStageAfterUnlock] = useState<number | null>(null);
 
   const isGoogleAdmin =
     Boolean(authUser?.emailVerified) && authUser?.email === ADMIN_EMAIL;
-  const isPaidOrAdmin = licenseVerified || Boolean(adminSessionToken) || isGoogleAdmin;
+  const isAdminUser = Boolean(adminSessionToken) || isGoogleAdmin;
+  const allStagesCompleted =
+    new Set(progress.completedStages.filter((s) => s >= 1 && s <= 37)).size >= 37;
+  const canToggleFreePlay = isAdminUser || allStagesCompleted;
+  const isPaidOrAdmin = licenseVerified || isAdminUser || (isGoogleAdmin && adminTrialBypass);
   const isTrialActive = trial.status === 'active' && trial.remainingMs > 0;
   const isUnlocked = isPaidOrAdmin || isTrialActive;
   const trialRemainingText = isTrialActive ? formatTrialRemaining(trial.remainingMs) : '';
   const displayHeroName = progress.heroName?.trim() || 'Umar';
+  const showMaintenanceOverlay = gameConfig.maintenanceMode && !isAdminUser;
 
   const checkpointsRef = useRef<AyatCheckpoint[]>([]);
   const stageRef = useRef<number>(1);
@@ -116,11 +145,18 @@ export default function App() {
   checkpointsRef.current = checkpoints;
   stageRef.current = currentStage;
 
-  // Startup Firestore connection check, auth listener, stored license check, and 24-hour trial check
+  // Startup Firestore connection check, live game config & payment sync, auth listener, stored license check, and trial check
   useEffect(() => {
     testConnection();
-    const unsub = onAuthStateChanged(auth, (user) => {
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
+    });
+    const unsubGameCfg = subscribeGameConfig((cfg) => {
+      setGameConfig(cfg);
+      engineRef.current?.setGameConfig(cfg);
+    });
+    const unsubPaySet = subscribePaymentSettings((pay) => {
+      setPaymentSettings(pay);
     });
     const savedCode = getStoredLicenseCode();
     if (savedCode) {
@@ -133,11 +169,20 @@ export default function App() {
         }
       });
     }
-    checkDeviceTrialStatus().then((st) => {
+    checkDeviceTrialStatus(loadLocalGameConfig().trialMinutes).then((st) => {
       setTrial(st);
     });
-    return unsub;
+    return () => {
+      unsubAuth();
+      unsubGameCfg();
+      unsubPaySet();
+    };
   }, []);
+
+  // Re-apply live gameConfig to Three.js engine whenever updated
+  useEffect(() => {
+    engineRef.current?.setGameConfig(gameConfig);
+  }, [gameConfig]);
 
   // Live 24-hour trial countdown & automatic lock when expired (even mid-game!)
   const isTrialNearExpiry = trial.remainingMs < 120_000;
@@ -179,50 +224,106 @@ export default function App() {
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
-    const engine = new GameEngine3D(container, {
-      onHudUpdate: (snapshot) => {
-        setHud(snapshot);
-        setPhase((prev) => {
-          if (
-            snapshot.phase === 'GAME_OVER' &&
-            prev !== 'GAME_OVER'
-          ) {
-            return 'GAME_OVER';
-          }
-          return prev;
-        });
+    const engine = new GameEngine3D(
+      container,
+      {
+        onHudUpdate: (snapshot) => {
+          setHud(snapshot);
+          setPhase((prev) => {
+            if (snapshot.phase === 'GAME_OVER' && prev !== 'GAME_OVER') {
+              return 'GAME_OVER';
+            }
+            return prev;
+          });
+        },
+        onRequestReciteAyat: (checkpointIdx) => {
+          setActiveCheckpointIdx(checkpointIdx);
+          setPhase('RECITE_AYAT');
+          engine.setPhase('RECITE_AYAT');
+        },
+        onRequestReciteGate: () => {
+          setPhase('RECITE_GATE');
+          engine.setPhase('RECITE_GATE');
+        },
+        onEnemyDefeated: () => {
+          updateProgress((p) => ({
+            ...p,
+            totalCyborgsDefeated: p.totalCyborgsDefeated + 1,
+          }));
+        },
+        onScoreChange: (newScore) => {
+          scoreRef.current = newScore;
+          updateProgress((p) => ({
+            ...p,
+            bestScore: Math.max(p.bestScore, newScore),
+          }));
+        },
+        onGraphicsAutoAdjust: (nextTier) => {
+          setGraphicsQuality(nextTier);
+        },
       },
-      onRequestReciteAyat: (checkpointIdx) => {
-        setActiveCheckpointIdx(checkpointIdx);
-        setPhase('RECITE_AYAT');
-        engine.setPhase('RECITE_AYAT');
-      },
-      onRequestReciteGate: () => {
-        setPhase('RECITE_GATE');
-        engine.setPhase('RECITE_GATE');
-      },
-      onEnemyDefeated: () => {
-        updateProgress((p) => ({
-          ...p,
-          totalCyborgsDefeated: p.totalCyborgsDefeated + 1,
-        }));
-      },
-      onScoreChange: (newScore) => {
-        scoreRef.current = newScore;
-        updateProgress((p) => ({
-          ...p,
-          bestScore: Math.max(p.bestScore, newScore),
-        }));
-      },
-    });
+      graphicsInit.quality,
+      graphicsInit.isManual
+    );
     engineRef.current = engine;
+    engine.setGameConfig(loadLocalGameConfig());
     engine.start();
 
     return () => {
       engine.destroy();
       engineRef.current = null;
     };
-  }, [updateProgress]);
+  }, [graphicsInit.isManual, graphicsInit.quality, updateProgress]);
+
+  const handleSelectGraphics = useCallback((next: GraphicsQuality) => {
+    sfx.uiClick();
+    setGraphicsQuality(next);
+    saveGraphicsQuality(next);
+    engineRef.current?.setGraphicsQuality(next, true);
+  }, []);
+
+  const handleCycleGraphics = useCallback(() => {
+    const idx = GRAPHICS_ORDER.indexOf(graphicsQuality);
+    const next = GRAPHICS_ORDER[(idx + 1) % GRAPHICS_ORDER.length];
+    handleSelectGraphics(next);
+  }, [graphicsQuality, handleSelectGraphics]);
+
+  // Keep invincibility & trial bypass strictly active only for verified Google admin account
+  useEffect(() => {
+    if (!isGoogleAdmin && adminInvincible) {
+      setAdminInvincible(false);
+    }
+    if (!isGoogleAdmin && adminTrialBypass) {
+      setAdminTrialBypass(false);
+    }
+    engineRef.current?.setAdminInvincible(isGoogleAdmin && adminInvincible);
+  }, [isGoogleAdmin, adminInvincible, adminTrialBypass]);
+
+  const handleToggleAdminInvincible = useCallback(
+    (next: boolean) => {
+      if (!isGoogleAdmin) return;
+      sfx.uiClick();
+      setAdminInvincible(next);
+      engineRef.current?.setAdminInvincible(next);
+    },
+    [isGoogleAdmin]
+  );
+
+  const handleToggleAdminTrialBypass = useCallback(
+    (next: boolean) => {
+      if (!isGoogleAdmin) return;
+      sfx.uiClick();
+      setAdminTrialBypass(next);
+    },
+    [isGoogleAdmin]
+  );
+
+  const handleResetTrial = useCallback(async (): Promise<{ cloudCleared: boolean }> => {
+    const res = await resetDeviceTrialForAdmin();
+    const fresh = await checkDeviceTrialStatus(gameConfig.trialMinutes);
+    setTrial(fresh);
+    return res;
+  }, [gameConfig.trialMinutes]);
 
   // Global Pause shortcut (Esc / P)
   useEffect(() => {
@@ -286,7 +387,7 @@ export default function App() {
     sfx.uiClick();
     setStartingTrial(true);
     try {
-      const st = await startDeviceFreeTrial();
+      const st = await startDeviceFreeTrial(gameConfig.trialMinutes);
       setTrial(st);
       if (st.status === 'active') {
         setShowPaymentGate(false);
@@ -299,7 +400,7 @@ export default function App() {
     } finally {
       setStartingTrial(false);
     }
-  }, [startingTrial, pendingStageAfterUnlock, startStage]);
+  }, [startingTrial, pendingStageAfterUnlock, startStage, gameConfig.trialMinutes]);
 
   const handleSignInAdminGoogle = useCallback(async () => {
     try {
@@ -418,7 +519,7 @@ export default function App() {
     activeCheckpointIdx !== null ? checkpoints[activeCheckpointIdx] : null;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#0e1525]">
+    <div className="relative h-[100dvh] w-full overflow-hidden bg-[#0e1525]">
       {/* Isolated full-viewport 3D Three.js WebGL Mount */}
       <div
         ref={mountRef}
@@ -446,6 +547,10 @@ export default function App() {
             trialRemainingText={trialRemainingText}
             startingTrial={startingTrial}
             isGoogleAdmin={isGoogleAdmin}
+            priceIdr={paymentSettings.priceIdr}
+            bankName={paymentSettings.bankName}
+            accountNumber={paymentSettings.accountNumber}
+            trialMinutes={gameConfig.trialMinutes}
             onStartTrial={handleStartTrial}
             onSaveHeroName={(name) =>
               updateProgress((p) => ({ ...p, heroName: name.trim().slice(0, 24) }))
@@ -460,7 +565,10 @@ export default function App() {
             }}
             onOpenAccess={() => setShowPaymentGate(true)}
             onOpenAdminPanel={() => setShowAdminPanel(true)}
+            onOpenAdminLogin={handleSignInAdminGoogle}
             onToggleMute={handleToggleMute}
+            graphicsQuality={graphicsQuality}
+            onCycleGraphics={handleCycleGraphics}
           />
         </div>
       )}
@@ -515,6 +623,7 @@ export default function App() {
           surahArabic={currentMeta.nameArabic}
           ayatItems={activeCheckpoint.items}
           nextWeaponHint={getNextWeaponHint(hud.ayatCollected + 1)}
+          minPassPct={gameConfig.minRecitationPassPct}
           onComplete={handleAyatComplete}
           onCancel={handleCancelRecite}
         />
@@ -528,6 +637,7 @@ export default function App() {
           surahName={currentMeta.nameLatin}
           surahArabic={currentMeta.nameArabic}
           ayatItems={surahAyat}
+          minPassPct={gameConfig.minRecitationPassPct}
           onComplete={handleGateComplete}
           onCancel={handleCancelRecite}
         />
@@ -541,7 +651,37 @@ export default function App() {
             <p className="mt-1 text-xs text-[#cbd5e1]">
               Stage {currentMeta.stage}/37 · Surah {currentMeta.nameLatin} ({currentMeta.surahNumber})
             </p>
-            <div className="mt-6 flex flex-col gap-2.5">
+            <div className="mt-4 rounded-lg border border-white/10 bg-[#0c1322]/75 p-2.5 text-left">
+              <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-[#e2e8f0]">Kualitas Grafik</span>
+                <span className="text-[#94a3b8]">
+                  Saran {graphicsInit.info.deviceLabel}: {GRAPHICS_PRESETS[graphicsInit.info.recommended].label}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {GRAPHICS_ORDER.map((tier) => {
+                  const active = graphicsQuality === tier;
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      onClick={() => handleSelectGraphics(tier)}
+                      className={`cursor-pointer rounded-md border px-2 py-1.5 text-xs font-bold transition-colors ${
+                        active
+                          ? 'border-[#38bdf8] bg-[#0284c7]/30 text-[#e0f2fe]'
+                          : 'border-white/10 bg-[#1e293b]/80 text-[#cbd5e1] hover:border-white/30'
+                      }`}
+                    >
+                      {GRAPHICS_PRESETS[tier].label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1.5 text-[10px] text-[#94a3b8]">
+                {GRAPHICS_PRESETS[graphicsQuality].shortDesc}
+              </p>
+            </div>
+            <div className="mt-5 flex flex-col gap-2.5">
               <button
                 onClick={() => {
                   setPhase('PLAYING');
@@ -650,10 +790,19 @@ export default function App() {
         <StageMapModal
           progress={progress}
           currentStage={currentStage}
-          onSelectStage={(st) => startStage(st, false)}
-          onToggleFreePlay={() =>
-            updateProgress((p) => ({ ...p, freePlay: !p.freePlay }))
-          }
+          canToggleFreePlay={canToggleFreePlay}
+          isAdmin={isAdminUser}
+          onSelectStage={(st) => {
+            const unlockedByProgress =
+              st <= progress.highestUnlocked || progress.completedStages.includes(st);
+            const unlockedByFreePlay = canToggleFreePlay && progress.freePlay;
+            if (!unlockedByProgress && !unlockedByFreePlay) return;
+            startStage(st, false);
+          }}
+          onToggleFreePlay={() => {
+            if (!canToggleFreePlay) return;
+            updateProgress((p) => ({ ...p, freePlay: !p.freePlay }));
+          }}
           onClose={() => setShowMap(false)}
         />
       )}
@@ -662,6 +811,7 @@ export default function App() {
       {showPaymentGate && (
         <PaymentGateModal
           trialStatus={trial.status}
+          trialMinutes={gameConfig.trialMinutes}
           startingTrial={startingTrial}
           onStartTrial={handleStartTrial}
           isGoogleAdmin={isGoogleAdmin}
@@ -691,10 +841,62 @@ export default function App() {
         />
       )}
 
+      {/* Live Announcement Banner */}
+      {gameConfig.liveAnnouncement.trim().length > 0 && !showAdminPanel && (
+        <div
+          className="pointer-events-none fixed inset-x-0 top-0 z-[38] flex justify-center px-3 pt-2"
+          style={{ paddingTop: 'max(0.4rem, env(safe-area-inset-top))' }}
+        >
+          <div className="flex max-w-xl items-center gap-2 rounded-lg border border-[#38bdf8]/55 bg-[#082f49]/92 px-3.5 py-1.5 text-center text-[11px] font-semibold text-[#e0f2fe] shadow-lg backdrop-blur-sm">
+            <Megaphone className="h-3.5 w-3.5 shrink-0 text-[#38bdf8]" />
+            <span>{gameConfig.liveAnnouncement}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Maintenance Mode Overlay (non-admin players only) */}
+      {showMaintenanceOverlay && (
+        <div className="fixed inset-0 z-[48] flex items-center justify-center bg-[#060a14]/95 p-4 text-center">
+          <div className="w-full max-w-md rounded-xl border border-[#f59e0b]/55 bg-[#121a2d] p-6 shadow-2xl">
+            <Wrench className="mx-auto mb-3 h-10 w-10 text-[#fbbf24]" />
+            <h2 className="font-display text-xl font-bold text-[#fde68a]">
+              Game Sedang Perawatan
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-[#cbd5e1]">
+              Jejak Juz 30 sedang diperbarui agar pengalaman bermain & menghafal semakin baik.
+              Silakan kembali beberapa saat lagi.
+            </p>
+            {gameConfig.liveAnnouncement.trim() && (
+              <p className="mt-3 rounded-lg border border-[#38bdf8]/35 bg-[#082f49]/50 px-3 py-2 text-xs font-medium text-[#e0f2fe]">
+                {gameConfig.liveAnnouncement}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={handleSignInAdminGoogle}
+              className="mt-5 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-[#162138] px-4 py-2 text-xs font-semibold text-[#cbd5e1] hover:border-[#f5c451] hover:text-[#fde68a]"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Masuk Admin</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Admin Panel */}
       {showAdminPanel && isGoogleAdmin && (
         <AdminPanel
           adminEmail={authUser?.email ?? ADMIN_EMAIL}
+          adminInvincible={adminInvincible}
+          adminTrialBypass={adminTrialBypass}
+          onToggleAdminInvincible={handleToggleAdminInvincible}
+          onToggleAdminTrialBypass={handleToggleAdminTrialBypass}
+          onResetTrial={handleResetTrial}
+          onGameConfigApplied={(cfg) => {
+            setGameConfig(cfg);
+            engineRef.current?.setGameConfig(cfg);
+          }}
+          onPaymentSettingsApplied={(pay) => setPaymentSettings(pay)}
           onSignOut={handleSignOutAdmin}
           onClose={() => setShowAdminPanel(false)}
         />

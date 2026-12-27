@@ -2,7 +2,7 @@
   "entities": {
     "PaymentSettings": {
       "title": "PaymentSettings",
-      "description": "BSI bank transfer instructions and game price managed by admin.",
+      "description": "Bank/e-wallet transfer instructions, license price, WhatsApp admin number, and message template managed by admin.",
       "type": "object",
       "properties": {
         "bankName": { "type": "string", "maxLength": 60 },
@@ -10,13 +10,56 @@
         "accountHolder": { "type": "string", "maxLength": 80 },
         "priceIdr": { "type": "number" },
         "whatsapp": { "type": "string", "maxLength": 24 },
+        "waTemplate": { "type": "string", "maxLength": 800 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["bankName", "accountNumber", "accountHolder", "priceIdr", "whatsapp", "updatedAt"]
     },
+    "GameConfig": {
+      "title": "GameConfig",
+      "description": "Live gameplay tuning, trial minutes, maintenance mode, announcement banner, and 4-weapon settings managed by admin.",
+      "type": "object",
+      "properties": {
+        "trialMinutes": { "type": "number" },
+        "healPerAyatPercent": { "type": "number" },
+        "minRecitationPassPct": { "type": "number" },
+        "playerHpMult": { "type": "number" },
+        "playerDamageMult": { "type": "number" },
+        "enemyHpMult": { "type": "number" },
+        "enemyDamageMult": { "type": "number" },
+        "dragonShieldMult": { "type": "number" },
+        "maintenanceMode": { "type": "boolean" },
+        "liveAnnouncement": { "type": "string", "maxLength": 240 },
+        "weapons": {
+          "type": "object",
+          "properties": {
+            "pisau": { "type": "object" },
+            "pedang": { "type": "object" },
+            "panah": { "type": "object" },
+            "pistol": { "type": "object" }
+          },
+          "required": ["pisau", "pedang", "panah", "pistol"]
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "trialMinutes",
+        "healPerAyatPercent",
+        "minRecitationPassPct",
+        "playerHpMult",
+        "playerDamageMult",
+        "enemyHpMult",
+        "enemyDamageMult",
+        "dragonShieldMult",
+        "maintenanceMode",
+        "liveAnnouncement",
+        "weapons",
+        "updatedAt"
+      ]
+    },
     "PaymentOrder": {
       "title": "PaymentOrder",
-      "description": "Player Rp 20.000 transfer confirmation waiting for admin approval and automatic code issuance.",
+      "description": "Player transfer confirmation waiting for admin verification and activation code issuance.",
       "type": "object",
       "properties": {
         "buyerName": { "type": "string", "minLength": 2, "maxLength": 80 },
@@ -45,7 +88,7 @@
     },
     "License": {
       "title": "License",
-      "description": "Single-device locked activation code issued after Rp 20.000 payment approval.",
+      "description": "Single-device locked activation code issued after payment verification or created manually by admin.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 8, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
@@ -69,7 +112,7 @@
     },
     "DeviceTrial": {
       "title": "DeviceTrial",
-      "description": "Immutable one-time 24-hour free trial start record locked to a single deviceId.",
+      "description": "Immutable one-time free trial start record locked to a single deviceId.",
       "type": "object",
       "properties": {
         "deviceId": { "type": "string", "minLength": 16, "maxLength": 100, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -82,11 +125,11 @@
   "firestore": {
     "/appSettings/{settingId}": {
       "schema": { "$ref": "#/entities/PaymentSettings" },
-      "description": "Public read-only BSI bank payment settings (doc: payment); writable only by verified admin."
+      "description": "Public read-only app settings (docs: 'payment' for PaymentSettings and 'gameConfig' for GameConfig); writable only by verified admin."
     },
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/PaymentOrder" },
-      "description": "Payment requests submitted by players for Rp 20.000; only admin can list or approve."
+      "description": "Payment requests submitted by players; only admin can list, approve, reject, or delete."
     },
     "/licenses/{code}": {
       "schema": { "$ref": "#/entities/License" },
@@ -94,7 +137,7 @@
     },
     "/trials/{deviceId}": {
       "schema": { "$ref": "#/entities/DeviceTrial" },
-      "description": "Immutable one-time 24-hour free trial record per deviceId anchored to server request.time."
+      "description": "Immutable one-time free trial record per deviceId anchored to server request.time; admin may delete to reset trial."
     }
   }
 }

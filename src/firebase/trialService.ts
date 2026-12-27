@@ -1,8 +1,9 @@
-import { doc, getDoc, serverTimestamp, setDoc, type Timestamp } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, type Timestamp } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './config';
 import { getDeviceId, getDeviceLabel } from '../utils/deviceId';
 
-export const TRIAL_DURATION_MS = 24 * 60 * 60 * 1000; // 1 hari (24 jam)
+export const DEFAULT_TRIAL_MINUTES = 24 * 60; // 1440 menit = 24 jam
+export const TRIAL_DURATION_MS = DEFAULT_TRIAL_MINUTES * 60 * 1000;
 const TRIAL_BACKUP_KEY = 'jejak_juz30_trial_start_ms_v1';
 
 export type TrialPhase = 'loading' | 'none' | 'active' | 'expired';
@@ -19,6 +20,14 @@ interface TrialDoc {
   deviceId: string;
   deviceLabel: string;
   startedAt?: Timestamp;
+}
+
+function resolveTrialDurationMs(trialMinutes?: number): number {
+  const mins =
+    typeof trialMinutes === 'number' && Number.isFinite(trialMinutes)
+      ? Math.max(1, Math.min(10080, trialMinutes))
+      : DEFAULT_TRIAL_MINUTES;
+  return mins * 60 * 1000;
 }
 
 function getBackupStartMs(): number | null {
@@ -60,7 +69,11 @@ export async function fetchServerClockOffsetMs(): Promise<number> {
   }
 }
 
-function buildStateFromStart(startedAtMs: number | null, serverOffsetMs: number): TrialState {
+function buildStateFromStart(
+  startedAtMs: number | null,
+  serverOffsetMs: number,
+  trialMinutes?: number
+): TrialState {
   if (startedAtMs === null) {
     return {
       status: 'none',
@@ -71,7 +84,7 @@ function buildStateFromStart(startedAtMs: number | null, serverOffsetMs: number)
     };
   }
   const nowMs = Date.now() + serverOffsetMs;
-  const expiresAtMs = startedAtMs + TRIAL_DURATION_MS;
+  const expiresAtMs = startedAtMs + resolveTrialDurationMs(trialMinutes);
   const remainingMs = Math.max(0, expiresAtMs - nowMs);
   return {
     status: remainingMs > 0 ? 'active' : 'expired',
@@ -83,10 +96,10 @@ function buildStateFromStart(startedAtMs: number | null, serverOffsetMs: number)
 }
 
 /**
- * Checks whether this device has never used its 1-day trial, is currently in trial,
+ * Checks whether this device has never used its trial, is currently in trial,
  * or has expired (anchored strictly to Firestore server timestamp + server /api/time).
  */
-export async function checkDeviceTrialStatus(): Promise<TrialState> {
+export async function checkDeviceTrialStatus(trialMinutes?: number): Promise<TrialState> {
   const deviceId = getDeviceId();
   const offset = await fetchServerClockOffsetMs();
   const backup = getBackupStartMs();
@@ -100,22 +113,22 @@ export async function checkDeviceTrialStatus(): Promise<TrialState> {
         // Use the earliest timestamp if both exist to prevent any tampering
         const resolved = backup !== null ? Math.min(serverStart, backup) : serverStart;
         setBackupStartMs(resolved);
-        return buildStateFromStart(resolved, offset);
+        return buildStateFromStart(resolved, offset, trialMinutes);
       }
     }
     // No Firestore record yet; honor local backup if player already started earlier offline
-    return buildStateFromStart(backup, offset);
+    return buildStateFromStart(backup, offset, trialMinutes);
   } catch (err) {
     console.warn('Could not read trial status:', err);
-    return buildStateFromStart(backup, offset);
+    return buildStateFromStart(backup, offset, trialMinutes);
   }
 }
 
 /**
- * Starts the one-time immutable 24-hour free trial for THIS device.
+ * Starts the one-time immutable free trial for THIS device.
  * If already started before, returns the existing status without resetting!
  */
-export async function startDeviceFreeTrial(): Promise<TrialState> {
+export async function startDeviceFreeTrial(trialMinutes?: number): Promise<TrialState> {
   const deviceId = getDeviceId();
   const deviceLabel = getDeviceLabel();
   const ref = doc(db, 'trials', deviceId);
@@ -128,11 +141,11 @@ export async function startDeviceFreeTrial(): Promise<TrialState> {
       const data = existingSnap.data() as TrialDoc;
       const started = data.startedAt?.toMillis?.() ?? backup ?? Date.now() + offset;
       setBackupStartMs(started);
-      return buildStateFromStart(started, offset);
+      return buildStateFromStart(started, offset, trialMinutes);
     }
 
     if (backup !== null) {
-      return buildStateFromStart(backup, offset);
+      return buildStateFromStart(backup, offset, trialMinutes);
     }
 
     await setDoc(ref, {
@@ -145,7 +158,7 @@ export async function startDeviceFreeTrial(): Promise<TrialState> {
     const createdData = createdSnap.exists() ? (createdSnap.data() as TrialDoc) : null;
     const startedMs = createdData?.startedAt?.toMillis?.() ?? Date.now() + offset;
     setBackupStartMs(startedMs);
-    return buildStateFromStart(startedMs, offset);
+    return buildStateFromStart(startedMs, offset, trialMinutes);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes('permission') || msg.includes('PERMISSION_DENIED')) {
@@ -154,7 +167,27 @@ export async function startDeviceFreeTrial(): Promise<TrialState> {
     // Fallback if offline: still start locally using current server-offset timestamp
     const fallbackStart = backup ?? Date.now() + offset;
     setBackupStartMs(fallbackStart);
-    return buildStateFromStart(fallbackStart, offset);
+    return buildStateFromStart(fallbackStart, offset, trialMinutes);
+  }
+}
+
+/**
+ * Admin-only helper to clear this device's trial record in Firestore & local backup
+ * so the owner can test the trial flow from scratch.
+ */
+export async function resetDeviceTrialForAdmin(): Promise<{ cloudCleared: boolean }> {
+  const deviceId = getDeviceId();
+  try {
+    localStorage.removeItem(TRIAL_BACKUP_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    await deleteDoc(doc(db, 'trials', deviceId));
+    return { cloudCleared: true };
+  } catch (err) {
+    console.warn('Could not clear cloud trial record (local cleared):', err);
+    return { cloudCleared: false };
   }
 }
 
@@ -167,4 +200,28 @@ export function formatTrialRemaining(remainingMs: number): string {
   if (hours > 0) return `${hours}j ${mins}m`;
   if (mins > 0) return `${mins}m ${secs}d`;
   return `${secs}d`;
+}
+
+export function formatTrialDurationLabel(trialMinutes?: number): string {
+  const totalMins = Math.max(
+    1,
+    Math.min(
+      10080,
+      Math.round(
+        typeof trialMinutes === 'number' && Number.isFinite(trialMinutes)
+          ? trialMinutes
+          : DEFAULT_TRIAL_MINUTES
+      )
+    )
+  );
+  const days = Math.floor(totalMins / 1440);
+  const remAfterDays = totalMins % 1440;
+  const hours = Math.floor(remAfterDays / 60);
+  const mins = remAfterDays % 60;
+
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days} Hari`);
+  if (hours > 0) parts.push(`${hours} Jam`);
+  if (mins > 0) parts.push(`${mins} Menit`);
+  return parts.join(' ');
 }

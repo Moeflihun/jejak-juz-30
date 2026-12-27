@@ -89,8 +89,64 @@ export function setStoredOrderId(orderId: string | null): void {
   }
 }
 
+const SAVED_ORDER_STATUS_KEY = 'jejak_juz30_order_status_v1';
+
+export interface PendingOrderStatus {
+  orderId: string;
+  status: 'MENUNGGU_VERIFIKASI';
+}
+
+export function getPendingOrderStatus(): PendingOrderStatus | null {
+  try {
+    const raw = localStorage.getItem(SAVED_ORDER_STATUS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PendingOrderStatus>;
+      if (
+        typeof parsed.orderId === 'string' &&
+        /^JUZ30-\d{8}-[A-Z0-9]{4}$/.test(parsed.orderId) &&
+        parsed.status === 'MENUNGGU_VERIFIKASI'
+      ) {
+        return { orderId: parsed.orderId, status: 'MENUNGGU_VERIFIKASI' };
+      }
+    }
+    const legacyId = getStoredOrderId();
+    if (legacyId && /^JUZ30-\d{8}-[A-Z0-9]{4}$/.test(legacyId)) {
+      return { orderId: legacyId, status: 'MENUNGGU_VERIFIKASI' };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function setPendingOrderStatus(info: PendingOrderStatus | null): void {
+  try {
+    if (info) {
+      // Strictly store only non-PII orderId and status (no buyer name or WA number)
+      localStorage.setItem(
+        SAVED_ORDER_STATUS_KEY,
+        JSON.stringify({
+          orderId: info.orderId.trim().toUpperCase(),
+          status: 'MENUNGGU_VERIFIKASI',
+        })
+      );
+      localStorage.setItem(SAVED_ORDER_KEY, info.orderId.trim().toUpperCase());
+    } else {
+      localStorage.removeItem(SAVED_ORDER_STATUS_KEY);
+      localStorage.removeItem(SAVED_ORDER_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function generateOrderId(): string {
-  const bytes = new Uint8Array(12);
+  const now = new Date();
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(4);
   if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
     crypto.getRandomValues(bytes);
   } else {
@@ -98,8 +154,8 @@ export function generateOrderId(): string {
       bytes[i] = Math.floor(Math.random() * 256);
     }
   }
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
-  return `ORD_${hex}`;
+  const suffix = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  return `JUZ30-${yyyy}${mm}${dd}-${suffix}`;
 }
 
 export function generateLicenseCode(): string {
